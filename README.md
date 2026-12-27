@@ -16,13 +16,13 @@
 <p>
   <a href="#dashboard"><img src="https://img.shields.io/badge/Dashboard-Direct3D%2012%20GPU-dc1f3a?style=for-the-badge&labelColor=18181b" alt="Dashboard Direct3D 12 GPU" /></a>
   <a href="#history-and-diff"><img src="https://img.shields.io/badge/Storage-SQLite%20History-27272a?style=for-the-badge&labelColor=18181b" alt="Storage SQLite History" /></a>
-  <a href="https://github.com/luciaans/Bloodforge/actions/workflows/ci.yml"><img src="https://img.shields.io/badge/CI-Passing-dc1f3a?style=for-the-badge&labelColor=18181b" alt="Bloodforge CI" /></a>
 </p>
 
 <p>
   <a href="https://github.com/luciaans/Bloodforge/releases/download/v0.1.0/bloodforge-v0.1.0-windows-x64.zip"><strong>Download v0.1.0 for Windows x64</strong></a> ·
   <a href="https://github.com/luciaans/Bloodforge/releases/download/v0.1.0/bloodforge-v0.1.0-windows-x64.zip.sha256">SHA-256</a> ·
-  <a href="#windows-zip">Verify and extract</a>
+  <a href="#windows-zip">Verify and extract</a> ·
+  <a href="https://github.com/luciaans/Bloodforge/actions/workflows/ci.yml">Bloodforge CI</a>
 </p>
 
 <p>
