@@ -334,4 +334,4 @@ On a Ryzen 7 6800H Windows machine, the median of three five-second loopback run
 
 ## Contributing and license
 
-Read [CONTRIBUTING.md](CONTRIBUTING.md) for local checks and the PR checklist. The project requirements live in [PRD.md](PRD.md). Bloodforge is distributed under the [MIT License](LICENSE).
+Read [CONTRIBUTING.md](CONTRIBUTING.md) for local checks and the PR checklist. Bloodforge is distributed under the [MIT License](LICENSE).
