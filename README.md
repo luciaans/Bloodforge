@@ -1,6 +1,6 @@
 <div align="center">
 
-<img src="docs/logo.svg" alt="Bloodforge" width="144" />
+<img src="docs/logo.png" alt="Bloodforge" width="136" />
 
 <h1>Bloodforge</h1>
 
