@@ -1,0 +1,22 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" fill="none">
+  <!-- Outer Forge Shield -->
+  <path d="M128 16 L222 60 V146 C222 196 177 228 128 242 C79 228 34 196 34 146 V60 Z"
+        fill="#18181b" stroke="#f4f4f5" stroke-width="6" stroke-linejoin="round" />
+  <path d="M128 28 L210 67 V144 C210 188 170 216 128 229 C86 216 46 188 46 144 V67 Z"
+        stroke="#27272a" stroke-width="2.5" stroke-linejoin="round" />
+
+  <!-- Crimson Blood Drop / Forge Flame -->
+  <path d="M128 46 C128 46 92 92 92 117 C92 137 108 152 128 152 C148 152 164 137 164 117 C164 92 128 46 128 46 Z"
+        fill="#dc1f3a" />
+  <path d="M128 60 C128 60 105 94 105 114 C105 127 115 137 128 137 C121 131 118 122 118 113 C118 96 128 60 128 60 Z"
+        fill="#ff4d67" opacity="0.75" />
+
+  <!-- Latency / Throughput Pulse Waveform -->
+  <polyline points="72,116 98,116 108,98 121,132 135,88 147,122 156,116 184,116"
+            stroke="#ffffff" stroke-width="5.5" stroke-linecap="round" stroke-linejoin="round" />
+
+  <!-- Blacksmith Anvil -->
+  <path d="M68 156 H184 L176 172 H152 V186 L172 200 H84 L104 186 V172 H86 C74 172 64 166 56 156 H68 Z"
+        fill="#f4f4f5" />
+  <path d="M84 200 H172 V208 H84 Z" fill="#a1a1aa" />
+</svg>

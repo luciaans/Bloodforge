@@ -1,19 +1,48 @@
-# Bloodforge
+<div align="center">
 
-[![Blood 0.0.23](https://img.shields.io/badge/Blood-0.0.23-dc1f3a)](https://github.com/anomalyco/blood/releases/tag/v0.0.23)
-[![License MIT](https://img.shields.io/badge/license-MIT-353535)](LICENSE)
-[![Windows x64](https://img.shields.io/badge/Windows-x64-353535)](windows/build.ps1)
-[![Bloodforge CI](https://github.com/luciaans/Bloodforge/actions/workflows/ci.yml/badge.svg)](https://github.com/luciaans/Bloodforge/actions/workflows/ci.yml)
+<img src="docs/logo.svg" alt="Bloodforge" width="144" />
 
-**Measure HTTP/1.1 throughput, latency and errors from one native executable.** Run a repeatable simulation, watch a live load test in the GPU dashboard, or enforce latency and error budgets in CI. Bloodforge stores runs locally in SQLite so you can compare results and export new reports without repeating traffic.
+<h1>Bloodforge</h1>
+
+<p><strong>Measure HTTP/1.1 throughput, latency, and errors from one native executable.</strong></p>
+
+<p>Run repeatable simulations, watch live load tests in a GPU dashboard, or enforce latency and error budgets in CI — with local SQLite history and instant report exports.</p>
+
+<p>
+  <a href="https://github.com/anomalyco/blood/releases/tag/v0.0.23"><img src="https://img.shields.io/badge/Blood-0.0.23-dc1f3a?style=for-the-badge&labelColor=18181b" alt="Blood 0.0.23" /></a>
+  <a href="windows/build.ps1"><img src="https://img.shields.io/badge/Platform-Windows%20x64-27272a?style=for-the-badge&labelColor=18181b" alt="Windows x64" /></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-27272a?style=for-the-badge&labelColor=18181b" alt="License MIT" /></a>
+</p>
+<p>
+  <a href="#dashboard"><img src="https://img.shields.io/badge/Dashboard-Direct3D%2012%20GPU-dc1f3a?style=for-the-badge&labelColor=18181b" alt="Dashboard Direct3D 12 GPU" /></a>
+  <a href="#history-and-diff"><img src="https://img.shields.io/badge/Storage-SQLite%20History-27272a?style=for-the-badge&labelColor=18181b" alt="Storage SQLite History" /></a>
+  <a href="https://github.com/luciaans/Bloodforge/actions/workflows/ci.yml"><img src="https://github.com/luciaans/Bloodforge/actions/workflows/ci.yml/badge.svg?style=for-the-badge&labelColor=18181b" alt="Bloodforge CI" /></a>
+</p>
+
+<p>
+  <a href="https://github.com/luciaans/Bloodforge/releases/download/v0.1.0/bloodforge-v0.1.0-windows-x64.zip"><strong>Download v0.1.0 for Windows x64</strong></a> ·
+  <a href="https://github.com/luciaans/Bloodforge/releases/download/v0.1.0/bloodforge-v0.1.0-windows-x64.zip.sha256">SHA-256</a> ·
+  <a href="#windows-zip">Verify and extract</a>
+</p>
+
+<p>
+  <a href="#quick-start">Quick start</a> ·
+  <a href="#build-from-source">Build</a> ·
+  <a href="#first-live-test">Live HTTP</a> ·
+  <a href="#scenarios">Scenarios</a> ·
+  <a href="#cli-reference">CLI</a> ·
+  <a href="#dashboard">Dashboard</a> ·
+  <a href="#history-and-diff">History</a> ·
+  <a href="#export-reports">Reports</a> ·
+  <a href="#github-actions">CI</a> ·
+  <a href="#troubleshooting">Troubleshooting</a>
+</p>
+
+</div>
 
 ![Bloodforge showing a seven-second staged simulation, throughput, latency percentiles, response counts and success rate](docs/dashboard.png)
 
-**[Download v0.1.0 for Windows x64](https://github.com/luciaans/Bloodforge/releases/download/v0.1.0/bloodforge-v0.1.0-windows-x64.zip)** · [SHA-256](https://github.com/luciaans/Bloodforge/releases/download/v0.1.0/bloodforge-v0.1.0-windows-x64.zip.sha256) · [Verify and extract](#windows-zip)
-
 **Status** — Experimental. The compiler is pre-alpha. Windows x64 is the tested platform. Bloodforge accepts plain HTTP only, including redirect destinations. Use a local test fixture or a service you have explicit permission to test. Keep production credentials and sensitive data out of scenarios.
-
-[Quick start](#quick-start) · [Build](#build-from-source) · [Live HTTP](#first-live-test) · [Scenarios](#scenarios) · [CLI](#cli-reference) · [Dashboard](#dashboard) · [History](#history-and-diff) · [Reports](#export-reports) · [CI](#github-actions) · [Troubleshooting](#troubleshooting)
 
 ## Quick start
 
