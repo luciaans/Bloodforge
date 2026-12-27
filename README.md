@@ -1,6 +1,6 @@
 <div align="center">
 
-<img src="docs/logo.png" alt="Bloodforge" width="136" />
+<img src="docs/logo.png" alt="Bloodforge" width="92" />
 
 <h1>Bloodforge</h1>
 
@@ -16,7 +16,7 @@
 <p>
   <a href="#dashboard"><img src="https://img.shields.io/badge/Dashboard-Direct3D%2012%20GPU-dc1f3a?style=for-the-badge&labelColor=18181b" alt="Dashboard Direct3D 12 GPU" /></a>
   <a href="#history-and-diff"><img src="https://img.shields.io/badge/Storage-SQLite%20History-27272a?style=for-the-badge&labelColor=18181b" alt="Storage SQLite History" /></a>
-  <a href="https://github.com/luciaans/Bloodforge/actions/workflows/ci.yml"><img src="https://github.com/luciaans/Bloodforge/actions/workflows/ci.yml/badge.svg?style=for-the-badge&labelColor=18181b" alt="Bloodforge CI" /></a>
+  <a href="https://github.com/luciaans/Bloodforge/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/luciaans/Bloodforge/ci.yml?branch=main&style=for-the-badge&label=Bloodforge%20CI&labelColor=18181b" alt="Bloodforge CI" /></a>
 </p>
 
 <p>
