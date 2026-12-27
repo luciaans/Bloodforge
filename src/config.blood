@@ -1,0 +1,215 @@
+namespace bloodforge
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+struct Target {
+    url: str = "",
+    method: str = "GET",
+    headers: Map<str,str> = Map.new(),
+    body: str = "",
+    body_file: str = "",
+    timeout_ms: u64 = 2000,
+    max_redirects: u64 = 0,
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+struct Stage {
+    duration: str,
+    target_rps: u64,
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+struct Load {
+    mode: str = "closed_loop",
+    duration: Option<str> = .None,
+    stages: Vec<Stage> = [],
+    vus: u64 = 1,
+    target_rps: u64 = 0,
+    max_in_flight: u64 = 50,
+    think_time_ms: u64 = 0,
+}
+
+@derive(std.Json, Copy)
+@std.Json(deny_unknown_fields)
+struct Limits {
+    p95_ms_lt: Option<f64> = .None,
+    p99_ms_lt: Option<f64> = .None,
+    error_rate_pct_lt: Option<f64> = .None,
+    min_rps: Option<f64> = .None,
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+struct Scenario {
+    name: str = "benchmark",
+    target: Target = Target {},
+    load: Load = Load {},
+    thresholds: Limits = Limits {},
+}
+
+struct Plan {
+    scenario: Scenario,
+    ramps: Vec<Ramp>,
+    request: http.ClientRequest,
+    duration_us: u64,
+    dry: bool,
+    seed: u64,
+    out: str, db: str, no_ui: bool,
+}
+
+@derive(Show)
+struct Invalid { reason: str }
+
+fn require(ok: bool, reason: str) fails { Invalid } {
+    if !ok { fail Invalid { reason: reason.clone() } }
+}
+
+fn number(s: str) -> u64 fails { Invalid } {
+    try { std.num.parse_u64(s)? } catch { _ => fail Invalid { reason: "Invalid integer: $s" } }
+}
+
+fn millis(s: str) -> u64 fails { Invalid } {
+    let ms = s.ends_with("ms")
+    require(s.ends_with("s"), "Expected duration in s or ms")?
+    let n = number(s[0..s.len() - (if ms { 2 } else { 1 })])?
+    require(n <= 86400000, "Duration too large")?
+    if ms { n } else { n * 1000 }
+}
+
+fn parse(args: Vec<str>) -> Plan needs { std.sys.Fs } fails { Invalid } {
+    require(args.len() > 0 && args[0] == "run", "Usage: bloodforge run URL [--config FILE] [-c N | --rate N/s] [-d 10s] [--dry-run]")?
+    let sc = Scenario {}
+    let dry = false
+    let seed = 0u64
+    let out = ""
+    let db = DEFAULT_DB
+    let no_ui = false
+    for pass in 0..2 {
+        loop (i: u64 = 1) {
+            if i >= args.len() { break }
+            let k = args[i].clone()
+            if k == "--dry-run" { dry = true; continue(i + 1) }
+            if k == "--no-ui" { no_ui = true; continue(i + 1) }
+            if !k.starts_with("-") {
+                require(i == 1, "Unexpected argument: $k")?
+                if pass == 1 { sc.target.url = k }
+                continue(i + 1)
+            }
+            require(i + 1 < args.len(), "Missing value for $k")?
+            let v = args[i + 1].clone()
+            if pass == 0 {
+                if k == "--config" {
+                    sc = try { std.json.decode<Scenario>(std.sys.Fs.read_text(v)?)? }
+                        catch {
+                            std.json.Bad { field, .. } => fail Invalid { reason: "Invalid scenario JSON in $v at $field" },
+                            _ => fail Invalid { reason: "Cannot read scenario JSON: $v" },
+                        }
+                }
+                continue(i + 2)
+            }
+            match k {
+                "--config" => {},
+                "-c" | "--vus" => { sc.load.vus = number(v)?; sc.load.mode = "closed_loop" },
+                "--rate" => {
+                    require(sc.load.stages.is_empty(), "Cannot combine --rate with stages")?
+                    sc.load.target_rps = if v.ends_with("/s") { number(v[0..v.len()-2])? } else { number(v)? }
+                    sc.load.mode = "open_loop"
+                },
+                "--max-in-flight" => sc.load.max_in_flight = number(v)?,
+                "--think-time" => sc.load.think_time_ms = millis(v)?,
+                "-d" | "--duration" => sc.load.duration = .Some(v),
+                "--seed" => seed = number(v)?,
+                "--db" => db = v,
+                "--out" => out = v,
+                "--timeout" => sc.target.timeout_ms = millis(v)?,
+                "--max-redirects" => sc.target.max_redirects = number(v)?,
+                "-X" | "--method" => sc.target.method = v,
+                "--body" => { sc.target.body = v; sc.target.body_file = "" },
+                "--body-file" => { sc.target.body_file = v; sc.target.body = "" },
+                "-H" => {
+                    let at = v.find(":") ?? 0
+                    require(at > 0, "Expected Header: value")?
+                    sc.target.headers.insert(v[0..at].trim(), v[at+1..v.len()].trim())
+                },
+                "--p95-ms-lt" => sc.thresholds.p95_ms_lt = .Some(std.num.parse_f64(v) ?? -1.0),
+                "--p99-ms-lt" => sc.thresholds.p99_ms_lt = .Some(std.num.parse_f64(v) ?? -1.0),
+                "--error-rate-pct-lt" => sc.thresholds.error_rate_pct_lt = .Some(std.num.parse_f64(v) ?? -1.0),
+                "--min-rps" => sc.thresholds.min_rps = .Some(std.num.parse_f64(v) ?? -1.0),
+                _ => fail Invalid { reason: "Unknown flag: $k" },
+            }
+            continue(i + 2)
+        }
+    }
+    let t = sc.target.clone()
+    let l = sc.load.clone()
+    let g = sc.thresholds
+    let ramps: Vec<Ramp> = []
+    let d = 0u64
+    if l.stages.is_empty() {
+        d = millis(l.duration.clone() ?? "10s")?
+    } else {
+        require(l.mode == "open_loop" && l.duration.is_none(), "Stages require open_loop without a separate duration")?
+        let rate = l.target_rps
+        let area = 0u64
+        for stage in l.stages {
+            let ms = millis(stage.duration)?
+            require(ms > 0 && ms <= 86400000-d, "Stages must be positive and total at most 24h")?
+            require(rate <= 1000000 && stage.target_rps <= 1000000, "Stage rate must be 0..1000000")?
+            let end = area + ms*(rate+stage.target_rps)
+            ramps.push(Ramp { start_us: d*1000, span_us: ms*1000, from_rps: rate, to_rps: stage.target_rps, area, end })
+            area = end
+            rate = stage.target_rps
+            d += ms
+        }
+        require(area > 1000, "Stages schedule no requests")?
+    }
+    require(d > 0 && d <= 86400000, "Duration must be positive and <= 24h")?
+    require(l.mode == "closed_loop" || (l.mode == "open_loop" && (!ramps.is_empty() || l.target_rps > 0) && l.target_rps <= 1000000), "Invalid mode or rate")?
+    require(l.vus > 0 && l.vus <= 1000 && l.max_in_flight > 0 && l.max_in_flight <= 1000, "Concurrency must be 1..1000")?
+    require(t.timeout_ms > 0 && t.timeout_ms <= 3600000 && t.max_redirects <= 20 && l.think_time_ms <= 86400000, "Invalid timeout, redirects or think time")?
+    require((g.p95_ms_lt ?? 1.0).is_finite() && (g.p99_ms_lt ?? 1.0).is_finite() && (g.min_rps ?? 0.0).is_finite(), "Threshold must be finite")?
+    require((g.p95_ms_lt ?? 1.0) > 0.0 && (g.p99_ms_lt ?? 1.0) > 0.0 && (g.min_rps ?? 0.0) >= 0.0 && (g.error_rate_pct_lt ?? 1.0) > 0.0 && (g.error_rate_pct_lt ?? 1.0) <= 100.0, "Invalid threshold")?
+    require(db != "" && db != out, "Choose a distinct database file")?
+    require(out == "" || report_format(out) != "", "Expected .json, .md, .csv or .html")?
+    require(t.url.starts_with("http://") && (try http.parse_url(t.url)).is_ok(), "Expected valid HTTP URL. HTTPS disabled (unaudited TLS)")?
+    require(t.body == "" || t.body_file == "", "Choose body or body_file")?
+    let method: http.Method = match t.method {
+        "GET" => .Get, "POST" => .Post, "DELETE" => .Delete, "HEAD" => .Head,
+        "PATCH" => .Patch, "PUT" => .Put, _ => fail Invalid { reason: "Unsupported HTTP method" },
+    }
+    let req = http.ClientRequest.new(method, t.url).with_timeout(.{ total_ms: t.timeout_ms })
+    for key in t.headers.keys_view() {
+        try { req.headers.set(key, t.headers.get(key)?)? } catch { _ => fail Invalid { reason: "Invalid header: $key" } }
+    }
+    if t.body_file != "" {
+        let data = try { std.sys.Fs.read(t.body_file)? } catch { _ => fail Invalid { reason: "Cannot read body file" } }
+        req = req.with_bytes_body(data)
+    } else if t.body != "" { req = req.with_bytes_body(std.bytes.of_str(t.body)) }
+    Plan { scenario: sc, ramps, request: req, duration_us: d * 1000, dry, seed, out, db, no_ui }
+}
+
+test "config defaults and overrides" {
+    let s = std.json.decode<Scenario>(r#"{"target":{"url":"http://localhost/"}}"#)?
+    assert s.load.vus == 1
+    provide { std.sys.MemFs } {
+        let p = parse(["run","http://localhost","--rate","100/s","-d","2s"])?
+        assert p.duration_us == 2000000 && p.scenario.load.target_rps == 100
+        assert (try parse(["run","https://localhost"])).is_err()
+        assert (try parse(["run","http://localhost","-d","-1s"])).is_err()
+    }
+}
+
+
+test "CLI overrides nested JSON and refuses unsupported fields" {
+    provide { std.sys.MemFs } {
+        std.sys.write_text("case.json", r#"{"target":{"url":"http://localhost","timeout_ms":20},"load":{"vus":2},"thresholds":{"min_rps":3}}"#)?
+        let p = parse(["run", "-c","5","--config","case.json","--timeout","1s"])?
+        assert p.scenario.load.vus == 5 && p.request.timeout.total_ms == 1000
+        assert p.scenario.thresholds.min_rps == .Some(3.0)
+        std.sys.write_text("case.json", r#"{"thresholds":{"min_rsp":3}}"#)?
+        assert (try parse(["run","http://localhost","--config","case.json"])).is_err()
+        assert (try parse(["run","http://localhost","--min-rps","inf"])).is_err()
+    }
+}

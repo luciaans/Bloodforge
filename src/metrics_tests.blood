@@ -1,0 +1,22 @@
+namespace bloodforge
+
+test "HDR percentiles stay ordered across the u64 range" {
+    verify.property(seed: 42, trials: 100) { mut t =>
+        let m = Metrics {}
+        for i in 0..100 { record(mut m, t.draw<u64>(), 200, 0, false) }
+        let r = summary(m, Scenario {}, true, 1000000)
+        r.min_us <= r.p50_us && r.p50_us <= r.p90_us && r.p90_us <= r.p95_us &&
+            r.p95_us <= r.p99_us && r.p99_us <= r.p999_us && r.p999_us <= r.max_us
+    }
+}
+
+test "strict latency and error limits, inclusive RPS" {
+    let m = Metrics {}
+    for i in 1..=100 { record(mut m, i, 200, 10, false) }
+    let r = summary(m, Scenario {}, true, 1000000)
+    assert r.p99_us == 99 && r.p50_us == 50
+    assert evaluate(mut r, Limits { min_rps: .Some(100.0) }) == 0
+    assert evaluate(mut r, Limits { p99_ms_lt: .Some(0.099) }) == 2
+    assert markdown(r).contains("FAIL")
+    assert std.json.decode<Report>(std.json.encode(r))?.violations.len() == 1
+}

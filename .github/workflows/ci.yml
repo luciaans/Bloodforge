@@ -1,0 +1,127 @@
+name: Bloodforge CI
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: bloodforge-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: windows-2025
+    timeout-minutes: 30
+    outputs:
+      report: ${{ steps.benchmark.outputs.report }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install pinned Blood x64
+        shell: pwsh
+        run: |
+          $zip = "$env:RUNNER_TEMP/blood.zip"
+          $sdk = "$env:RUNNER_TEMP/blood"
+          Invoke-WebRequest https://github.com/anomalyco/blood/releases/download/v0.0.23/blood-0.0.23-windows-x86_64.zip -OutFile $zip
+          if ((Get-FileHash $zip).Hash -ne '5db3eb5c56217271f373b0000e5e6f8943a2eb22bf043af9d9da8aa95a2869dc') {
+            throw 'Unexpected Blood archive checksum'
+          }
+          Expand-Archive $zip $sdk
+          "$sdk/bin" >> $env:GITHUB_PATH
+      - name: Check, test, lint and build with the Windows SDK
+        shell: pwsh
+        run: |
+          $vs = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          & "$vs\Common7\Tools\Launch-VsDevShell.ps1" -Arch amd64 -HostArch amd64 -SkipAutomaticLocation
+          $env:PATH = "$env:ProgramFiles\LLVM\bin;$env:PATH"
+          $env:BLOOD_CPU = 'x86-64'
+          blood --version
+          blood pkg fetch
+          if ($LASTEXITCODE) { throw 'Package fetch failed' }
+          blood check
+          if ($LASTEXITCODE) { throw 'Check failed' }
+          blood test --frozen
+          if ($LASTEXITCODE) { throw 'Tests failed' }
+          blood lint --frozen
+          if ($LASTEXITCODE) { throw 'Lint failed' }
+          .\windows\build.ps1
+          git diff --exit-code -- package.lock
+      - name: Test report rendering and comment updates
+        run: node --test .github/report.test.cjs
+      - name: Run deterministic benchmark
+        id: benchmark
+        shell: pwsh
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $false
+          .\bloodforge.exe run --config examples/health.json --dry-run --seed 42 --no-ui --out report.json
+          $code = $LASTEXITCODE
+          if ($code -notin 0,2) { throw "Benchmark failed ($code)" }
+          $report = Get-Content report.json -Raw | ConvertFrom-Json
+          if ($report.exit_code -ne $code -or !$report.dry_run) { throw 'Unexpected report' }
+          "report=$($report | ConvertTo-Json -Compress)" >> $env:GITHUB_OUTPUT
+          "baseline=$(Get-Content examples/health.baseline.json -Raw | ConvertFrom-Json | ConvertTo-Json -Compress)" >> $env:GITHUB_OUTPUT
+          "code=$code" >> $env:GITHUB_OUTPUT
+          exit 0
+      - name: Summarize benchmark
+        uses: ./
+        with:
+          report: ${{ steps.benchmark.outputs.report }}
+          baseline: ${{ steps.benchmark.outputs.baseline }}
+      - name: Save Windows binary and report
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: bloodforge-windows-x64
+          path: |
+            bloodforge.exe
+            report.json
+          if-no-files-found: error
+          retention-days: 7
+      - name: Enforce thresholds after saving the report
+        if: steps.benchmark.outputs.code == '2'
+        run: exit 2
+      - name: Package Windows build on main
+        if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+        shell: pwsh
+        run: .\windows\package.ps1
+      - name: Save portable ZIP and SHA-256
+        if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: bloodforge-portable-windows-x64
+          path: dist/*.zip*
+          if-no-files-found: error
+          retention-days: 7
+
+  comment:
+    needs: build
+    if: >-
+      !cancelled() && github.event_name == 'pull_request' &&
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      github.actor != 'dependabot[bot]' && needs.build.outputs.report != ''
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      pull-requests: write
+    steps:
+      # Never run PR code or download PR binaries in this job.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.pull_request.base.sha }}
+          persist-credentials: false
+      - name: Load trusted baseline
+        id: base
+        if: hashFiles('action.yml') != '' && hashFiles('examples/health.baseline.json') != ''
+        run: echo "baseline=$(jq -c . examples/health.baseline.json)" >> "$GITHUB_OUTPUT"
+      - name: Update PR comment
+        if: steps.base.outputs.baseline != ''
+        uses: ./
+        with:
+          report: ${{ needs.build.outputs.report }}
+          baseline: ${{ steps.base.outputs.baseline }}
+          token: ${{ github.token }}

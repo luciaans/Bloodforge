@@ -1,0 +1,139 @@
+namespace bloodforge
+
+@derive(Copy)
+struct User {
+    ticket: Option<http.ReactorTicket> = .None,
+    ready: u64 = 0,
+    start: u64 = 0,
+    status: u16 = 0,
+    bytes: u64 = 0,
+}
+
+struct Reading { index: u64, body: http.BodyHandle }
+
+fn timed_out(e: http.ClientError) -> bool {
+    e is .Request { kind: .Timeout { .. }, .. }
+}
+
+fn complete(mut u: User, now: u64, wait: u64, timeout: bool, stats: std.sync.Mutex<Session>, limit: u64) {
+    let elapsed = now - u.start
+    stats.with { mut session =>
+        session.runner = transition(session.runner, .Finish, limit) ?? session.runner
+        advance(mut session.metrics, u.start / 1000000)
+        record(mut session.metrics, elapsed, u.status, u.bytes, timeout)
+    }
+    u = User { ready: now + wait }
+}
+
+fn multiplex(p: Plan, size: u64, config: http.ClientReactorConfig, epoch: u64, next: std.sync.Atomic<u64>, stats: std.sync.Mutex<Session>, stop: std.tasks.CancelToken)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Random, http.HostLookup, std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError } {
+    let core = http.ClientReactorCore.open(config)?
+    defer http.ClientReactorCore.shutdown(move core)
+    let users = Vec.filled(size, User {})
+    let bodies = Vec.new_linear<Reading>()
+    defer {
+        for reading in move bodies {
+            let Reading { index: _, body } = move reading
+            let _ = core.submit_close(move body, true, std.sys.Clock.now())
+        }
+    }
+    let l = p.scenario.load.clone()
+    let limit = workers(l)
+    let open = l.mode == "open_loop"
+    let wait = if open { 0u64 } else { l.think_time_ms * 1000 }
+    let at = 0u64
+    if open { at = due(p, next.fetch_add(1, .Relaxed)) }
+    loop {
+        let now = (std.sys.Clock.now() - epoch) / 1000
+        if stop.is_cancelled() {
+            for i in 0..size {
+                if users[i].ticket.is_some() {
+                    users[i].status = 0
+                    complete(mut users[i], now, wait, false, stats, limit)
+                }
+            }
+            break
+        }
+        let sleep = 5000u64
+        let busy = false
+        let submitted = 0u64
+        for i in 0..size {
+            if users[i].ticket.is_some() { busy = true; continue }
+            if !open { at = users[i].ready }
+            if now >= p.duration_us || at >= p.duration_us { continue }
+            busy = true
+            if now < at { sleep = std.num.min(sleep, at - now); continue }
+            // Dispatch ready sockets between connection bursts.
+            if submitted >= 8 { sleep = 0; break }
+            if !admit(stats, limit) { break }
+            users[i].start = if open { at } else { (std.sys.Clock.now() - epoch) / 1000 }
+            if open { at = due(p, next.fetch_add(1, .Relaxed)) }
+            submitted += 1
+            match try config.resolve_request(p.request.clone(), .None) {
+                .Ok(prep) => users[i].ticket = .Some(core.submit_open(move prep, std.sys.Clock.now())),
+                .Err(err) => complete(mut users[i], (std.sys.Clock.now() - epoch) / 1000, wait, timed_out(err), stats, limit),
+            }
+        }
+        if !busy { break }
+        if !core.has_events() { let _ = core.poll_once(.Some(sleep * 1000))? }
+        let events = core.take_events()
+        for event in move events {
+            let key = event_key(event)
+            let index = size
+            for j in 0..size { if users[j].ticket == .Some(key) { index = j; break } }
+            let ns = std.sys.Clock.now()
+            let t = (ns - epoch) / 1000
+            let (bytes, done, failed, timeout) = match move event {
+                .Opened { response, .. } => {
+                    let (status, _, body) = http.OpenedResponse.into_parts(move response)
+                    if index == size {
+                        let _ = core.submit_close(move body, true, ns)
+                        continue
+                    }
+                    users[index].status = status
+                    if core.submit_read(body, 65536, ns) is .Err(err) {
+                        let _ = core.submit_close(move body, true, ns)
+                        users[index].status = 0
+                        complete(mut users[index], t, wait, timed_out(err), stats, limit)
+                    } else { bodies.push_linear(Reading { index, body }) }
+                    continue
+                },
+                .OpenFailed { err, .. } => {
+                    if index < size { complete(mut users[index], t, wait, timed_out(err), stats, limit) }
+                    continue
+                },
+                .Closed { .. } => continue,
+                .ReadDone { chunk, .. } => (chunk.data.len(), chunk.done, false, false),
+                .ReadFailed { err, .. } => (0u64, true, true, timed_out(err)),
+            }
+            if index >= size { continue }
+            for j in 0..bodies.len_linear() {
+                if bodies.view_linear()[j].index != index { continue }
+                let reading = bodies.swap_remove(j) ?? break
+                let Reading { index: _, body } = move reading
+                users[index].bytes += bytes
+                if !done {
+                    if core.submit_read(body, 65536, ns) is .Err(e) {
+                        failed = true
+                        timeout = timed_out(e)
+                    } else {
+                        bodies.push_linear(Reading { index, body })
+                        break
+                    }
+                }
+                if failed { users[index].status = 0 }
+                let _ = core.submit_close(move body, failed, ns)
+                complete(mut users[index], t, wait, timeout, stats, limit)
+                break
+            }
+        }
+    }
+}
+
+fn event_key(event: http.ReactorEvent) -> http.ReactorTicket {
+    match event {
+        .Opened { slot, gen, .. } | .OpenFailed { slot, gen, .. } |
+        .ReadDone { slot, gen, .. } | .ReadFailed { slot, gen, .. } |
+        .Closed { slot, gen } => http.ReactorTicket { slot, gen },
+    }
+}

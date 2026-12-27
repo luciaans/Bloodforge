@@ -1,0 +1,552 @@
+namespace bloodforge
+
+@derive(Copy, Eq)
+enum Msg { Tick, Pause, Zoom, Focus { line: u64 }, Reset, Stop }
+
+@derive(Copy)
+struct Tick { ms: u64, count: u64, rate: u64, p50: u64, p95: u64, p99: u64 }
+
+struct Board {
+    title: str, limit: u64, duration: u64,
+    finished: bool = false, settled: bool = false, passed: bool = false, paused: bool = false, stopping: bool = false, span: u64 = 60,
+    focus: u64 = 0,
+    mean_ms: str = "", max_ms: str = "", bytes: u64 = 0,
+    globe_ms: u64 = 0,
+    flow_ms: u64 = 0, start_ns: u64 = 0, age_ms: u64 = 0, finish_ms: u64 = 0,
+    data: Vec<u64> = Vec.filled(36, 0u64),
+    ticks: Vec<Tick> = [],
+}
+
+fn refresh(mut b: Board, f: Feed) {
+    if b.paused { return }
+    let .Some(v) = snapshot(f.cells) else { return }
+    if v[0] == b.data[0] || v[1] == 0 { return }
+    let count = 0u64
+    let ms = 0u64
+    for t in b.ticks {
+        if t.ms + 1000 <= v[1] { count = t.count; ms = t.ms }
+    }
+    let rate = (v[2] - count) * 1000 / (v[1] - ms)
+    // Keep one point per second so three curves fit the 256-stroke canvas.
+    if !b.ticks.is_empty() && (b.ticks[b.ticks.len()-1].ms-1)/1000 == (v[1]-1)/1000 {
+        let _ = b.ticks.pop() ?? return
+    }
+    b.ticks.push(Tick { ms: v[1], count: v[2], rate, p50: v[33], p95: v[34], p99: v[35] })
+    if b.ticks.len() > 61 { b.ticks = b.ticks.slice(1, b.ticks.len()) }
+    b.data = move v
+}
+
+fn shell(b: Board, mut sh: ui.app.Shell<u64, Msg>) {
+    sh.window(1, "Bloodforge", 1080.0, 760.0)
+    if !b.settled { sh.every("frame", std.time.millis(16), Msg.Tick) }
+    else if !b.paused && b.data[14] == 0 { sh.every("globe", std.time.millis(33), Msg.Tick) }
+}
+
+fn update(mut b: Board, move msg: Msg, mut _cmd: ui.Cmds<Msg>) {
+    match msg {
+        .Pause => b.paused = !b.paused,
+        .Stop => b.stopping = true,
+        .Zoom => b.span = std.num.max(1u64, std.num.min(b.span, (b.data[1]+999)/1000) / 2),
+        .Reset => { b.span = 60; b.focus = 0 },
+        .Focus(line) => b.focus = if b.focus == line { 0 } else { line },
+        .Tick => {
+            let now = std.perf.now_ns()
+            if b.start_ns == 0 { b.start_ns = now }
+            animate(mut b, (now - b.start_ns) / 1000000)
+        },
+    }
+}
+
+const OUTRO_MS: u64 = 1200
+
+fn animate(mut b: Board, age: u64) {
+    // A dry run may finish before the first frame. Let the intro play first.
+    if b.finished && b.finish_ms == 0 { b.finish_ms = std.num.max(720u64, age) }
+    if !b.paused && (!b.finished || age <= b.finish_ms) { b.flow_ms += age - b.age_ms }
+    // Exclude long gaps when the result view resumes after a pause.
+    if !b.paused { b.globe_ms += std.num.min(80u64, age-b.age_ms) }
+    b.age_ms = age
+    b.settled = b.finished && age >= b.finish_ms + OUTRO_MS
+}
+
+fn outro(b: Board) -> u64 {
+    if b.finish_ms == 0 || b.age_ms <= b.finish_ms { return 0 }
+    std.num.min(OUTRO_MS, b.age_ms-b.finish_ms)
+}
+
+fn reveal(ms: u64, delay: u64) -> f32 {
+    if ms <= delay { return 0.0 }
+    let left = 1.0f32 - std.num.min(ms-delay, 480u64).to_f32()/480.0
+    1.0 - left*left*left
+}
+
+fn badge(b: Board) -> str {
+    if !b.finished { return if b.paused { "PAUSED" } else { "LIVE" } }
+    if b.data[2] == 0 { return "NO DATA" }
+    if b.data[3] == b.data[2] { return "ALL FAILED" }
+    if b.passed { "PASS" } else { "FAIL" }
+}
+
+fn rgb(color: u32) -> ui.Color { ui.Color.from_rgb(color, 1.0) }
+
+fn label(mut v: ui.View<Msg>, key: str, value: str, size: f32, color: u32) {
+    let style = v.style(.{ color: .Some(rgb(color)), font: .{ size_pt: size, face: if size >= 20.0 { ui.FACE_BOLD } else { ui.FACE_MONO } } })
+    v.text(key, value, style)
+}
+
+// Horizontal spans traced from the supplied mark (y, left, right), in source pixels.
+fn drop_layer(mut ctx: ui.canvas.Ctx, spans: [(f32, f32, f32)], scale: f32, center: f32, ink: ui.Color) {
+    // Overlap scanlines to avoid antialiasing seams between adjacent triangles.
+    let i = 1u64
+    let y = spans[0].0
+    while y < spans[spans.len()-1].0 {
+        while y > spans[i].0 { i += 1 }
+        let (y0, l0, r0) = spans[i-1]
+        let (y1, l1, r1) = spans[i]
+        let t = (y-y0)/(y1-y0)
+        let left = 15.0f32+(l0+(l1-l0)*t-432.0)*scale
+        let right = 15.0f32+(r0+(r1-r0)*t-432.0)*scale
+        let row = center+(y-576.0)*scale
+        ctx.line(.{ x: left, y: row }, .{ x: right, y: row }, .{ width: 1.0, ink })
+        y += 0.56/scale
+    }
+}
+
+fn drop_logo(mut ctx: ui.canvas.Ctx, beat: f32, intro: f32) {
+    let scale = (42.0f32+2.0*beat)/644.0
+    let center = 11.0f32+12.0*intro
+    let shadow: [(f32, f32, f32); 25] = [
+        (317.0, 395.0, 395.0), (352.0, 374.0, 384.0), (390.0, 352.0, 377.0), (430.0, 328.0, 374.0),
+        (470.0, 305.0, 377.0), (500.0, 288.0, 384.0), (530.0, 270.0, 394.0), (560.0, 252.0, 408.0),
+        (590.0, 236.0, 427.0), (620.0, 225.0, 447.0), (650.0, 218.0, 467.0), (676.0, 216.0, 482.0),
+        (698.0, 216.0, 492.0), (715.0, 218.0, 499.0), (740.0, 224.0, 504.0), (760.0, 230.0, 505.0),
+        (780.0, 240.0, 504.0), (800.0, 251.0, 500.0), (820.0, 266.0, 492.0), (838.0, 283.0, 482.0),
+        (855.0, 303.0, 468.0), (870.0, 326.0, 451.0), (880.0, 346.0, 433.0), (887.0, 367.0, 412.0),
+        (890.0, 390.0, 390.0),
+    ]
+    drop_layer(mut ctx, shadow, scale, center, rgb(0x990014))
+    let flame: [(f32, f32, f32); 26] = [
+        (254.0, 432.0, 432.0), (315.0, 408.0, 468.0), (352.0, 399.0, 490.0), (390.0, 394.0, 512.0),
+        (430.0, 393.0, 536.0), (470.0, 398.0, 559.0), (500.0, 406.0, 577.0), (530.0, 419.0, 594.0),
+        (560.0, 437.0, 612.0), (590.0, 458.0, 628.0), (620.0, 479.0, 640.0), (650.0, 499.0, 646.0),
+        (676.0, 514.0, 648.0), (698.0, 524.0, 648.0), (715.0, 529.0, 646.0), (740.0, 534.0, 640.0),
+        (760.0, 535.0, 634.0), (780.0, 533.0, 625.0), (800.0, 529.0, 613.0), (820.0, 522.0, 598.0),
+        (838.0, 513.0, 581.0), (855.0, 501.0, 561.0), (870.0, 488.0, 539.0), (880.0, 476.0, 519.0),
+        (891.0, 461.0, 488.0), (898.0, 450.0, 450.0),
+    ]
+    drop_layer(mut ctx, flame, scale, center, rgb(0xe71830))
+    let glint: [(f32, f32, f32); 7] = [
+        (499.0, 333.0, 333.0), (560.0, 297.0, 313.0), (590.0, 280.0, 306.0), (620.0, 265.0, 301.0),
+        (650.0, 257.0, 298.0), (676.0, 255.0, 297.0), (698.0, 298.0, 298.0),
+    ]
+    drop_layer(mut ctx, glint, scale, center, rgb(0xe71830))
+    let reflection: [(f32, f32, f32); 6] = [
+        (715.0, 257.0, 257.0), (740.0, 264.0, 304.0), (780.0, 284.0, 316.0), (800.0, 299.0, 324.0),
+        (820.0, 321.0, 336.0), (839.0, 349.0, 349.0),
+    ]
+    drop_layer(mut ctx, reflection, scale, center, rgb(0xe71830))
+}
+
+// Condensed lettering drawn at native DPI. Each glyph occupies 20 x 38 pt.
+fn masthead(mut v: ui.View<Msg>, b: Board) {
+    v.canvas("brand", .{ w: 302.0, h: 46.0 }) { mut ctx, _t =>
+        let beat = if b.finished || b.paused { 0.0f32 } else { 1.0f32 - reveal(b.age_ms%980, 0) }
+        drop_logo(mut ctx, beat, reveal(b.age_ms, 0))
+        // B L O O D F O R G E
+        for i in 0..10 {
+            let x = 47.0f32 + 25.0*i.to_f32() + (if i >= 5 { 4.0 } else { 0.0 })
+            let color = if i < 5 { rgb(0xe71830).mix_srgb(rgb(0xff4156), i.to_f32()/4.0) }
+                else { rgb(0xf7f2eb) }
+            let round = i == 2 || i == 3 || i == 6 || i == 8
+            let bowl = i == 0 || i == 7
+            let top = 4.0f32 + 4.0*(1.0-reveal(b.age_ms, i*18))
+            let stroke = ui.canvas.StrokeStyle { width: 7.6, ink: color }
+            let bar = ui.canvas.StrokeStyle { width: 6.0, ink: color }
+            let inset = if round { 10.0f32 } else { 0.0f32 }
+            ctx.line(.{ x: x+3.8, y: top+inset }, .{ x: x+3.8, y: top+38.0-inset }, stroke)
+            if round || i == 4 {
+                ctx.arc(.{ x: x+10.0, y: top+10.0 }, 6.2, if round { 3.14159 } else { 4.71239 }, 6.28319, stroke)
+                ctx.arc(.{ x: x+10.0, y: top+28.0 }, 6.2, 0.0, if round { 3.14159 } else { 1.5708 }, stroke)
+                ctx.line(.{ x: x+16.2, y: top+10.0 }, .{ x: x+16.2, y: top+28.0 }, stroke)
+                if i == 8 {
+                    ctx.line(.{ x: x+12.0, y: top+14.0 }, .{ x: x+21.0, y: top+14.0 }, .{ width: 5.0, ink: rgb(0x0b0b0b) })
+                    ctx.line(.{ x: x+9.0, y: top+20.0 }, .{ x: x+20.0, y: top+20.0 }, bar)
+                }
+                if round { continue }
+            }
+            let right = x + if bowl || i == 4 { 10.3f32 } else { 19.0f32 }
+            if i != 1 { ctx.line(.{ x, y: top+3.0 }, .{ x: right, y: top+3.0 }, bar) }
+            if i != 5 && i != 7 { ctx.line(.{ x, y: top+35.0 }, .{ x: right, y: top+35.0 }, bar) }
+            if i != 1 && i != 4 { ctx.line(.{ x, y: top+19.0 }, .{ x: right-1.0, y: top+19.0 }, bar) }
+            if bowl {
+                ctx.arc(.{ x: x+9.0, y: top+11.0 }, 8.0, -1.5708, 1.5708, bar)
+                if i == 0 { ctx.arc(.{ x: x+9.0, y: top+27.0 }, 8.0, -1.5708, 1.5708, bar) }
+                else { ctx.line(.{ x: x+12.0, y: top+19.0 }, .{ x: x+17.0, y: top+38.0 }, stroke) }
+            }
+        }
+    }
+}
+
+fn heading(mut v: ui.View<Msg>, title: str) {
+    label(mut v, "title", title, 15.0, 0xf7f5f2)
+    v.canvas("underline", .{ w: 48.0, h: 4.0 }) { mut ctx, _t =>
+        ctx.line(.{ x: 0.0, y: 2.5 }, .{ x: 31.0, y: 1.5 }, .{ width: 3.0, ink: rgb(0xdc1f3a) })
+        ctx.line(.{ x: 29.0, y: 1.5 }, .{ x: 48.0, y: 2.5 }, .{ width: 2.0, ink: rgb(0xdc1f3a) })
+    }
+}
+
+fn button(mut v: ui.View<Msg>, key: str, text: str, msg: Msg) {
+    let stop = msg == .Stop
+    let style = v.style(.{ bg: .Some(rgb(0x0b0b0b)), color: .Some(rgb(if stop { 0xff3650 } else { 0xd9d6d4 })),
+        hover_bg: .Some(rgb(0x331319)), pressed_bg: .Some(rgb(0x671224)),
+        pad: ui.Insets.all(8.0), font: .{ size_pt: 13.0, face: ui.FACE_MONO } })
+    v.button_styled(key, text, style, msg)
+}
+
+fn card(mut v: ui.View<Msg>, key: str, name: str, value: str, ink: u32, panel: ui.StyleId) {
+    v.col(key, .{ gap: 7.0, style: panel, pad: ui.Insets.all(14.0) }) { mut c =>
+        label(mut c, "label", name, 12.0, 0xbcb8b8)
+        label(mut c, "value", value, 25.0, ink)
+    }
+}
+
+fn metric(t: Tick, line: u64) -> u64 {
+    match line { 0 => t.rate, 1 => t.p50, 2 => t.p95, _ => t.p99 }
+}
+
+fn ink(line: u64) -> u32 {
+    match line { 0 => 0xff354f, 1 => 0xfaf7ee, 2 => 0xffaf79, _ => 0xff435b }
+}
+
+fn latency_ms(us: u64) -> str { rounded(us.to_f64()/1000.0) }
+
+fn percentile_tab(mut v: ui.View<Msg>, b: Board, line: u64, name: str) {
+    let active = b.focus == line
+    let color = ink(line)
+    let style = v.style(.{ bg: .Some(rgb(if active { color } else { 0x171515 })),
+        color: .Some(rgb(if active { 0x0b0b0b } else if b.focus == 0 { color } else { 0xb0abaa })),
+        hover_bg: .Some(rgb(if active { 0xedece7 } else { 0x392329 })),
+        pad: .{ left: 8.0, right: 8.0, top: 5.0, bottom: 5.0 },
+        font: .{ size_pt: 12.0, face: ui.FACE_MONO } })
+    v.button_styled(name, "$name  ${latency_ms(b.data[32+line])}", style, Msg.Focus(line))
+}
+
+fn chart(mut v: ui.View<Msg>, b: Board, width: f32, latency: bool, panel: ui.StyleId) {
+    let first = if latency { 1u64 } else { 0u64 }
+    let end = if latency { 4u64 } else { 1u64 }
+    let scale = if latency && b.focus > 0 { b.focus } else { end-1 }
+    let last = b.data[1]
+    let span = std.num.min(b.span * 1000, std.num.max(last, 1000u64))
+    let origin = std.num.max(span, last) - span
+    let peak = 0u64
+    for t in b.ticks {
+        if t.ms >= origin { peak = std.num.max(peak, metric(t, scale)) }
+    }
+    let key = if latency { "latency" } else { "traffic" }
+    v.col(key, .{ gap: 10.0, style: panel, pad: .{ left: 16.0, right: 16.0, top: 5.0, bottom: 5.0 } }) { mut c =>
+        let title = if latency { "LATENCY  /  ms" } else { "THROUGHPUT" }
+        heading(mut c, title)
+        c.row("legend", .{ gap: 7.0, h: .Fixed { pt: 27.0 }, align: .Center }) { mut l =>
+            if latency {
+                percentile_tab(mut l, b, 1, "p50")
+                percentile_tab(mut l, b, 2, "p95")
+                percentile_tab(mut l, b, 3, "p99")
+            } else {
+                let stamp = l.style(.{ bg: .Some(rgb(0xe92540)) })
+                l.row("peak", .{ w: .Hug, style: stamp, pad: .{ left: 7.0, right: 7.0, top: 4.0, bottom: 4.0 } }) { mut s =>
+                    label(mut s, "rate", "$peak req/s", 13.0, 0x080808)
+                }
+                label(mut l, "caption", "peak in view", 12.0, 0xbcb8b8)
+            }
+        }
+        c.canvas("plot", .{ w: width, h: 140.0 }) { mut ctx, _time =>
+            for j in 0..5 {
+                let y = 4.0f32 + j.to_f32() * 33.0
+                ctx.line(.{ x: 0.0, y }, .{ x: width, y }, .{ ink: rgb(0x292626) })
+            }
+            let edge = width*reveal(b.age_ms, 70)
+            for j in 0..5 {
+                let x = j.to_f32()*width/4.0
+                ctx.line(.{ x, y: 4.0 }, .{ x, y: 136.0 }, .{ ink: rgb(0x1e1c1c) })
+            }
+            for k in first..end {
+                if latency && b.focus > 0 && k != b.focus { continue }
+                let x = 0.0f32
+                let y = 136.0f32
+                let initial = true
+                let stripe = 0.0f32
+                for t in b.ticks {
+                    if t.ms < origin { continue }
+                    let tx = width * (t.ms-origin).to_f32() / span.to_f32()
+                    let ty = 136.0f32 - metric(t,k).to_f32() * 129.0 / std.num.max(peak,1u64).to_f32()
+                    if initial { y = ty; initial = false }
+                    if x >= edge { break }
+                    let right = std.num.min(tx, edge)
+                    let top = if tx > edge { y + (ty-y)*(edge-x)/(tx-x) } else { ty }
+                    if !latency {
+                        let fill = rgb(0x64101f)
+                        let fade = rgb(0x0b0b0b)
+                        ctx.tri(.{ x, y }, .{ x: right, y: top }, .{ x, y: 136.0 }, fill, fill, fade, 0)
+                        ctx.tri(.{ x: right, y: top }, .{ x: right, y: 136.0 }, .{ x, y: 136.0 }, fill, fade, fade, 0)
+                        // At most 144 hatch marks plus 61 samples and five grid lines.
+                        while stripe < right {
+                            let start = y + (top-y)*(stripe-x)/(right-x)
+                            let depth = std.num.min(136.0f32-start, 3.0f32+((stripe*17.0).to_u64()%16).to_f32())
+                            ctx.line(.{ x: stripe, y: start }, .{ x: stripe, y: start+depth }, .{ width: 1.0, ink: rgb(0xbd1c35), tail_feather_px: 3.0 })
+                            stripe += width/144.0
+                        }
+                    }
+                    ctx.line(.{ x, y }, .{ x: right, y: top }, .{ width: 2.0, ink: rgb(ink(k)) })
+                    if !latency && b.ticks.len() <= 16 && tx <= edge && tx > 0.0 {
+                        ctx.arc(.{ x: tx, y: ty }, 1.6, 0.0, 6.28319, .{ width: 3.4, ink: rgb(0xff5269) })
+                    }
+                    x = tx
+                    y = ty
+                }
+            }
+        }
+        c.row("axis", .{ align: .Center }) { mut axis =>
+            axis.col("start", .{}) { mut a => label(mut a, "from", "${origin/1000}s", 12.0, 0xaaa6a6) }
+            let max_label = if latency { "${latency_ms(peak)} ms" } else { "$peak req/s" }
+            label(mut axis, "scale", "0 - $max_label", 12.0, 0xaaa6a6)
+            axis.col("end", .{ align: .End }) { mut a => label(mut a, "to", "${rounded(last.to_f64()/1000.0)}s", 12.0, 0xaaa6a6) }
+        }
+    }
+}
+
+// A fixed light and rotating surface give the halftone globe depth.
+fn terrain(x: f32, y: f32, z: f32) -> f32 {
+    let ridge = std.f32.sin(6.0*x+2.0*y) + std.f32.sin(5.0*y-3.0*z)
+    let coast = std.f32.sin(10.0*z+7.0*x-5.0*y) + 0.45*std.f32.sin(22.0*y+18.0*x)
+    std.num.clamp(0.5f32 + 1.7*(ridge+0.52*coast-0.12), 0.0f32, 1.0f32)
+}
+
+fn orbit_point(angle: f32) -> ui.canvas.Pt {
+    let x = 61.0f32*std.f32.cos(angle)
+    let y = 15.0f32*std.f32.sin(angle)
+    ui.canvas.Pt { x: 64.0+0.94*x+0.34*y, y: 48.0-0.34*x+0.94*y }
+}
+
+// Clip each strip independently to keep the dot grid under 256 strokes per canvas.
+fn outcome(mut v: ui.View<Msg>, b: Board) {
+    let count = b.data[2]
+    let ok = count - b.data[3]
+    let share = ok.to_f32()/std.num.max(1u64,count).to_f32()
+    let angle = (b.globe_ms%16000).to_f32()*6.283185/16000.0
+    let sn = std.f32.sin(angle)
+    let cs = std.f32.cos(angle)
+    let orbit = (b.globe_ms%4600).to_f32()*6.283185/4600.0
+    v.row("outcome", .{ gap: 14.0, align: .Center }) { mut row =>
+        row.col("globe", .{ w: .Fixed { pt: 128.0 } }) { mut globe =>
+            for band in 0..6 {
+                globe.canvas("strip$band", .{ w: 128.0, h: 16.0 }) { mut ctx, _t =>
+                    let base = band.to_f32()*16.0
+                    ctx.set_clip(ui.Rect.new(0.0, 0.0, 128.0, 16.0))
+                    let intro = reveal(b.age_ms, 100+band*32)
+                    for j in 0..5 {
+                        let y = j.to_f32()*3.2+1.6
+                        let dy = (y+base-48.0)/45.0
+                        let chord = std.f32.sqrt(std.num.max(0.0f32, 1.0-dy*dy))
+                        for i in 0..29 {
+                            let x = 18.4f32+i.to_f32()*3.2+((band+j)%2).to_f32()*1.6
+                            let dx = (x-64.0)/45.0
+                            let depth = 1.0f32-dx*dx-dy*dy
+                            if depth <= 0.0 { continue }
+                            let z = std.f32.sqrt(depth)
+                            let u = 0.94f32*dx-0.34*dy
+                            let land = terrain(cs*u-sn*z, 0.34*dx+0.94*dy, sn*u+cs*z)
+                            let light = std.num.clamp(0.75f32*z-0.42*dx-0.52*dy, 0.0f32, 1.0f32)
+                            let side = (0.6f32+0.92*light+(0.64+0.92*light)*land)*intro
+                            let ink = if count == 0 { 0x807879u32 } else if dx >= (2.0*share-1.0)*chord { 0xff2541u32 } else { 0xedece7u32 }
+                            ctx.line(.{ x: x-side/2.0, y }, .{ x: x+side/2.0, y }, .{ width: side, ink: rgb(ink) })
+                        }
+                    }
+                    // Hide the far side of the orbit where the sphere occludes it.
+                    for k in 0..64 {
+                        let a = k.to_f32()*6.283185/64.0
+                        let p = orbit_point(a)
+                        let q = orbit_point(a+6.283185/64.0)
+                        if k >= 32 && (p.x-64.0)*(p.x-64.0)+(p.y-48.0)*(p.y-48.0) < 2025.0 { continue }
+                        ctx.line(.{ x: p.x, y: p.y-base }, .{ x: q.x, y: q.y-base }, .{ width: 1.1, ink: rgb(if k < 32 { 0xef2340 } else { 0x7e1828 }) })
+                    }
+                    let dot = orbit_point(orbit)
+                    if orbit < 3.141593 || (dot.x-64.0)*(dot.x-64.0)+(dot.y-48.0)*(dot.y-48.0) >= 2025.0 {
+                        let pos = ui.canvas.Pt { x: dot.x, y: dot.y-base }
+                        ctx.arc(pos, 2.9, 0.0, 6.28319, .{ width: 5.9, ink: rgb(0x5a0b19) })
+                        ctx.arc(pos, 1.9, 0.0, 6.28319, .{ width: 4.0, ink: rgb(0xff2446) })
+                        ctx.arc(pos, 0.7, 0.0, 6.28319, .{ width: 1.5, ink: rgb(0xffefe5) })
+                    }
+                }
+            }
+        }
+        row.col("summary", .{ gap: 5.0 }) { mut info =>
+            label(mut info, "label", "SUCCESS RATE", 12.0, 0xbcb8b8)
+            let pct = if count == 0 { "--" } else { "${rounded(ok.to_f64()*100.0/count.to_f64())}%" }
+            label(mut info, "pct", pct, 24.0, 0xedece7)
+            label(mut info, "count", "$ok of $count", 12.0, 0xbcb8b8)
+        }
+    }
+}
+
+fn draw(_id: u64, b: Board, mut v: ui.View<Msg>) {
+    let w = std.num.max(240.0f32, (v.width() - 60.0) / 2.0 - 32.0)
+    let hist_width = std.num.max(160.0f32, (v.width() - 72.0) / 3.0 - 32.0)
+    let bg = v.style(.{ bg: .Some(rgb(0x0b0b0b)) })
+    let panel = v.style(.{ bg: .Some(rgb(0x151313)) })
+    let rate = if b.finished { rounded(b.data[2].to_f64()*1000.0/std.num.max(1u64,b.data[1]).to_f64()) } else if b.ticks.is_empty() { "0" } else { std.text.show(b.ticks[b.ticks.len()-1].rate) }
+    let percent = rounded(b.data[3].to_f64() * 100.0 / std.num.max(1u64, b.data[2]).to_f64())
+    v.col("page", .{ h: .Fill, style: bg, pad: ui.Insets.all(24.0), gap: 11.0 }) { mut page =>
+        page.key(.Space, .{}, Msg.Pause)
+        for i in 1..4 { page.key(.Char { ch: (48+i).to_u32() }, .{}, Msg.Focus(i)) }
+        page.key(.Escape, .{}, Msg.Stop)
+        page.key(.Char { ch: 114 }, .{}, Msg.Reset)
+        page.row("head", .{ gap: 12.0, align: .Center }) { mut h =>
+            masthead(mut h, b)
+            let stamp = h.style(.{ bg: .Some(rgb(if b.finished && b.passed && b.data[2] > b.data[3] { 0xedece7 } else { 0xf52a46 })) })
+            h.row("stamp", .{ w: .Hug, style: stamp, pad: ui.Insets.all(5.0) }) { mut s =>
+                label(mut s, "state", badge(b), 12.0, 0x080808)
+            }
+            h.col("target", .{}) { mut t => label(mut t, "url", b.title, 14.0, 0xbcb8b8) }
+            if !b.finished { button(mut h, "pause", if b.paused { "RESUME" } else { "PAUSE" }, .Pause) }
+            button(mut h, "zoom", "ZOOM +", .Zoom)
+            button(mut h, "reset", "RESET", .Reset)
+            button(mut h, "stop", if b.finished { "CLOSE" } else { "STOP" }, .Stop)
+        }
+        let track = page.width()-48.0
+        page.col("timeline", .{}) { mut timeline =>
+            if b.settled {
+                timeline.row("report", .{ h: .Fixed { pt: 40.0 }, align: .Center, gap: 8.0 }) { mut r =>
+                    if b.data[2] == 0 {
+                        label(mut r, "none", "No requests completed.", 13.0, 0xbcb8b8)
+                    } else {
+                        label(mut r, "a", "Mean latency", 13.0, 0xbcb8b8)
+                        label(mut r, "mean", "${b.mean_ms} ms", 13.0, 0xedece7)
+                        label(mut r, "b", "   /   slowest", 13.0, 0xbcb8b8)
+                        label(mut r, "max", "${b.max_ms} ms", 13.0, 0xedece7)
+                        label(mut r, "c", "   /   received", 13.0, 0xbcb8b8)
+                        label(mut r, "bytes", "${b.bytes} bytes", 13.0, 0xedece7)
+                        label(mut r, "d", "   /   timeouts", 13.0, 0xbcb8b8)
+                        label(mut r, "timeouts", "${b.data[9]}", 13.0, if b.data[9] > 0 { 0xff435b } else { 0xedece7 })
+                    }
+                }
+            } else {
+                timeline.canvas("stream", .{ w: track, h: 40.0 }) { mut ctx, _t =>
+                    // Decorative flow, independent of measured request counts.
+                    let elapsed = outro(b)
+                    // Integrate a linear slowdown, keeping the final position frame-rate independent.
+                    let coast = if b.paused { 0u64 } else { elapsed - elapsed*elapsed/(2*OUTRO_MS) }
+                    let flow = b.flow_ms + coast
+                    for i in 0..220 {
+                        let phase = (i*4391 + flow*(2+i%4))%10000
+                        let t = phase.to_f32()/10000.0
+                        let x = t*(track-18.0)
+                        let wave = std.f32.sin(t*12.566)
+                        let y0 = 20.0f32 + wave*7.0 + ((i*37%97).to_f32()-48.0)*(0.08+wave*wave*0.17)
+                        let u = std.num.clamp((elapsed.to_f32()-t*600.0)/600.0, 0.0f32, 1.0f32)
+                        let fade = u*u*(3.0-2.0*u)
+                        let y = y0 + (44.0-y0)*fade
+                        let color = if i%5 == 0 { 0xee1f3eu32 } else if i%7 == 0 { 0xeeeae7u32 } else { 0x675658u32 }
+                        ctx.line(.{ x, y }, .{ x: x+2.0+(i%16).to_f32(), y }, .{ ink: rgb(color).mix_srgb(rgb(0x0b0b0b), fade), tail_feather_px: 5.0 })
+                    }
+                }
+            }
+            timeline.canvas("progress", .{ w: track, h: 8.0 }) { mut ctx, _t =>
+                let fraction = if b.finished { 1.0f32 } else { std.num.min(1.0f32, b.data[1].to_f32() / std.num.max(1u64,b.duration*1000).to_f32()) }
+                let progress = track*fraction*reveal(b.age_ms,0)
+                ctx.line(.{ x: 0.0, y: 4.0 }, .{ x: track, y: 4.0 }, .{ ink: rgb(0x413538) })
+                ctx.line(.{ x: 0.0, y: 4.0 }, .{ x: progress, y: 4.0 }, .{ ink: rgb(0xdc1f3a) })
+                ctx.arc(.{ x: std.num.max(4.0f32,progress-4.0), y: 4.0 }, 1.9, 0.0, 6.28319, .{ width: 4.0, ink: rgb(0xdc1f3a) })
+            }
+        }
+        page.row("kpi", .{ gap: 0.0 }) { mut row =>
+            card(mut row, "elapsed", "ELAPSED", if b.finished { "${rounded(b.data[1].to_f64()/1000.0)} s" } else { "${b.data[1]/1000} / ${b.duration}s" }, 0xf7f5f2, panel)
+            card(mut row, "rate", if b.finished { "AVG REQ / SEC" } else { "REQ / SEC" }, "$rate", 0xff435b, panel)
+            card(mut row, "requests", "REQUESTS", "${b.data[2]}", 0xf7f5f2, panel)
+            card(mut row, "vu", "IN FLIGHT", "${b.data[4]} / ${b.limit}", 0xf7f5f2, panel)
+            card(mut row, "err", "ERROR RATE", "$percent%", if b.data[3] > 0 { 0xff435b } else { 0xf7f5f2 }, panel)
+        }
+        page.row("charts", .{ gap: 12.0 }) { mut row =>
+            chart(mut row, b, w, false, bg)
+            chart(mut row, b, w, true, bg)
+        }
+        page.row("bottom", .{ gap: 12.0, h: .Fill }) { mut row =>
+            row.col("distribution", .{ style: bg, pad: .{ left: 16.0, right: 16.0, top: 6.0 }, gap: 10.0, h: .Fill }) { mut c =>
+                heading(mut c, "DISTRIBUTION")
+                label(mut c, "subtitle", "HDR histogram   /   logarithmic scale", 12.0, 0xaaa6a6)
+                c.canvas("hist", .{ w: hist_width, h: 112.0 }) { mut ctx, _t =>
+                    let peak = 1u64
+                    for j in 21..33 { peak = std.num.max(peak, b.data[j]) }
+                    for j in 0..12 {
+                        let x = (j.to_f32()+0.5) * hist_width / 12.0
+                        ctx.line(.{ x, y: 2.0 }, .{ x, y: 112.0 }, .{ width: hist_width/18.0, ink: rgb(0x191717) })
+                        if b.data[21+j] == 0 { continue }
+                        let height = 108.0f32 * b.data[21+j].to_f32() / peak.to_f32() * reveal(b.age_ms, 100+j*12)
+                        for step in 0..18 {
+                            let y = 110.0f32 - 6.0*step.to_f32()
+                            if 110.0-y >= height { break }
+                            ctx.line(.{ x: x-hist_width/36.0, y }, .{ x: x+hist_width/36.0, y }, .{ width: 4.5, ink: rgb(0xf52a46) })
+                        }
+                    }
+                }
+                label(mut c, "axis", "<256us   1ms    4ms    16ms    65ms   262+ms", 11.0, 0xaaa6a6)
+            }
+            row.col("status", .{ style: bg, pad: .{ left: 16.0, right: 16.0, top: 6.0 }, gap: 10.0, h: .Fill }) { mut c =>
+                heading(mut c, "RESPONSES")
+                for i in 0..6 {
+                    let total = b.data[5+i]
+                    let pct = rounded(total.to_f64()*100.0 / std.num.max(b.data[2],1u64).to_f64())
+                    let color = if total == 0 { 0xaaa6a6u32 } else if i < 2 { 0xf7f5f2u32 } else { 0xff435bu32 }
+                    c.row("status$i", .{ gap: 6.0, align: .Center }) { mut r =>
+                        r.col("code", .{ w: .Fixed { pt: 83.0 } }) { mut name =>
+                            label(mut name, "name", category(i), 12.0, color)
+                        }
+                        r.canvas("bar", .{ w: 68.0, h: 12.0 }) { mut ctx, _t =>
+                            for j in 0..16 {
+                                let x = 4.0f32*j.to_f32()
+                                ctx.line(.{ x, y: 10.0 }, .{ x: x+6.0, y: 2.0 }, .{ ink: rgb(0x454242) })
+                            }
+                            let width = 66.0f32 * total.to_f32()/std.num.max(1u64,b.data[2]).to_f32()*reveal(b.age_ms,100)
+                            if width > 0.0 {
+                                ctx.line(.{ x: 0.0, y: 6.0 }, .{ x: width, y: 6.0 }, .{ width: 10.0, ink: rgb(0xe11d3a) })
+                                for n in 0..22 {
+                                    let cut = n.to_f32()*3.0
+                                    if cut >= width { break }
+                                    ctx.line(.{ x: cut, y: 1.0 }, .{ x: cut, y: 11.0 }, .{ ink: rgb(0x380910), dash_period: 3.0, dash_duty: 0.45 })
+                                }
+                            }
+                        }
+                        label(mut r, "total", "$total  $pct%", 12.0, color)
+                    }
+                }
+            }
+            row.col("errors", .{ style: bg, pad: .{ left: 16.0, right: 16.0, top: 6.0 }, gap: 10.0, h: .Fill }) { mut c =>
+                heading(mut c, "OUTCOME")
+                if b.data[14] == 0 { outcome(mut c, b) }
+                if b.data[11] == 0 { label(mut c, "empty", if b.data[2] == 0 { if b.finished { "No results" } else { "Waiting for results" } } else { "No errors recorded" }, 12.0, 0xaaa6a6) }
+                c.col("log", .{ gap: 1.0 }) { mut log =>
+                    for i in 11..21 {
+                        if b.data[i] > 0 { label(mut log, "error$i", error_name(b.data[i]), 12.0, 0xff435b) }
+                    }
+                }
+            }
+        }
+        label(mut page, "keys", if b.finished { if b.data[14] != 0 { "1 2 3   Focus percentile     R   Reset          ESC   Close" } else if b.paused { "SPACE   Resume globe      1 2 3   Focus percentile     R   Reset          ESC   Close" } else { "SPACE   Pause globe       1 2 3   Focus percentile     R   Reset          ESC   Close" } } else { "SPACE   Pause / resume charts          1 2 3   Focus percentile     R   Reset          ESC   Stop benchmark" }, 12.0, 0xaaa6a6)
+    }
+}
+
+fn finish_board(mut b: Board, m: Metrics, elapsed: u64) {
+    let f = feed()
+    publish(f.cells, m, 0, std.num.max(1u64, elapsed / 1000))
+    b.data = snapshot(f.cells) ?? Vec.filled(36, 0u64)
+    b.mean_ms = rounded(m.sum/std.num.max(1u64,m.count).to_f64()/1000.0)
+    b.max_ms = latency_ms(m.high)
+    b.bytes = m.bytes
+    b.ticks.clear()
+    let start = std.num.max(60u64, m.series.len()+1)-60
+    for i in start..=m.series.len() {
+        let q = if i == m.series.len() { point(m) } else { m.series[i] }
+        let ms = std.num.min(b.data[1], (i+1)*1000)
+        let span = std.num.max(1u64, ms - std.num.min(ms, i*1000))
+        b.ticks.push(Tick { ms, count: q.count, rate: q.count*1000/span, p50: q.p50, p95: q.p95, p99: q.p99 })
+    }
+}

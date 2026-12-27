@@ -1,0 +1,19 @@
+namespace bloodforge
+
+fn evaluate(mut r: Report, limits: Limits) -> u8 {
+    let a = r.p95_us.to_f64() / 1000.0
+    let b = r.p99_us.to_f64() / 1000.0
+    if limits.p95_ms_lt is .Some(v) {
+        if a >= v { r.violations.push("p95 $a ms >= $v ms") }
+    }
+    if limits.p99_ms_lt is .Some(v) {
+        if b >= v { r.violations.push("p99 $b ms >= $v ms") }
+    }
+    if limits.error_rate_pct_lt is .Some(v) {
+        if r.error_rate_pct >= v { r.violations.push("error rate ${r.error_rate_pct}% >= $v%") }
+    }
+    if limits.min_rps is .Some(v) {
+        if r.rps < v { r.violations.push("RPS ${r.rps} < $v") }
+    }
+    if r.violations.is_empty() { 0 } else { 2 }
+}

@@ -1,0 +1,20 @@
+{
+  "name": "local-health",
+  "target": {
+    "method": "GET",
+    "url": "http://127.0.0.1:8080/health",
+    "timeout_ms": 2000
+  },
+  "load": {
+    "mode": "open_loop",
+    "duration": "1s",
+    "target_rps": 1000,
+    "max_in_flight": 50
+  },
+  "thresholds": {
+    "p95_ms_lt": 80,
+    "p99_ms_lt": 150,
+    "error_rate_pct_lt": 0.5,
+    "min_rps": 980
+  }
+}

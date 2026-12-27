@@ -1,0 +1,1 @@
+{"name":"local-health","mode":"open_loop","dry_run":true,"duration_us":1000000,"total_requests":1000,"errors":0,"timeouts":0,"rps":1000.0,"bytes_per_sec":128000.0,"error_rate_pct":0.0,"min_us":502,"mean_us":2507.235,"max_us":4492,"p50_us":2527,"p90_us":4127,"p95_us":4319,"p99_us":4479,"p999_us":4492,"partial":false,"exit_code":0,"violations":[]}

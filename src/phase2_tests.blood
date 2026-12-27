@@ -1,0 +1,112 @@
+namespace bloodforge
+
+test "snapshots are coherent and error stream keeps distinct codes" {
+    let f = feed()
+    assert snapshot(f.cells).is_none()
+    let m = Metrics {}
+    record(mut m, 1000, 200, 12, false)
+    record(mut m, 4000, 404, 0, false)
+    advance(mut m, 1)
+    record(mut m, 5000, 0, 0, true)
+    record(mut m, 5000, 404, 0, false)
+    publish(f.cells, m, 3, 1500)
+    let v = snapshot(f.cells) ?? []
+    assert v[1] == 1500 && v[2] == 4 && v[3] == 3 && v[4] == 3
+    assert v[5] == 1 && v[7] == 2 && v[9] == 1
+    assert v[11] == 404 && v[12] == 1 && v[13] == 0
+    assert m.series[0].count == 2 && point(m).errors == 2
+    let b = Board { title: "test", limit: 3, duration: 2 }
+    refresh(mut b, f)
+    b.paused = true
+    publish(f.cells, m, 1, 1600)
+    refresh(mut b, f)
+    assert b.data[1] == 1500
+    b.paused = false
+    for i in 17..750 {
+        publish(f.cells, m, 1, i*100)
+        refresh(mut b, f)
+    }
+    assert b.ticks.len() == 61
+    assert b.ticks[60].ms == 74900
+}
+
+test "SQLite persists metrics, omits secrets and compares runs" {
+    provide { std.sys.Clock.Fixed, std.sys.MemFs, sql.sqlite.Memory } {
+        let p = parse(["run","http://localhost/path?token=secret","-H","Authorization: secret","--body","secret","--no-ui","--dry-run"])?
+        assert p.no_ui
+        let m = Metrics {}
+        record(mut m, 1000, 200, 12, false)
+        let a = save(p, summary(m, p.scenario, true, 1000000), m, 10)?
+        advance(mut m, 1)
+        record(mut m, 5000, 503, 0, false)
+        let b = save(p, summary(m, p.scenario, true, 2000000), m, 20)?
+        assert lookup(b)?.total_requests == 2
+        assert diff(lookup(a)?, lookup(b)?).contains("regressed")
+        let missing: Option<Saved> = try lookup("unknown")
+        assert missing.is_none()
+        assert sql"SELECT count(*) FROM timeseries_buckets WHERE run_id=$b".scalar<i64>()? == 2
+        assert sql"SELECT count(*) FROM error_samples WHERE run_id=$b".scalar<i64>()? == 1
+        assert sql"SELECT sum(count) FROM histogram_buckets WHERE run_id=$b".scalar<i64>()? == 2
+        assert !sql"SELECT config_json FROM runs WHERE id=$b".scalar<str>()?.contains("secret")
+    }
+}
+
+test "dashboard reveal stops and total failure overrides a passing threshold badge" {
+    assert reveal(20, 30) == 0.0 && reveal(720, 230) == 1.0
+    assert reveal(150, 0) < reveal(300, 0)
+    let b = Board { title: "test", duration: 1, limit: 1, finished: true, passed: true }
+    assert badge(b) == "NO DATA"
+    b.data[2] = 150
+    b.data[3] = 150
+    assert badge(b) == "ALL FAILED"
+    b.data[3] = 0
+    assert badge(b) == "PASS"
+}
+
+test "particle outro waits for intro and settles relative to completion" {
+    let b = Board { title: "test", duration: 5, limit: 1 }
+    animate(mut b, 5000)
+    b.finished = true
+    animate(mut b, 5016)
+    assert !b.settled && outro(b) == 0
+    animate(mut b, 5616)
+    assert !b.settled && outro(b) == 600
+    animate(mut b, 6216)
+    assert b.settled && outro(b) == OUTRO_MS
+    let dry = Board { title: "dry", duration: 1, limit: 1, finished: true }
+    animate(mut dry, 0)
+    animate(mut dry, 720)
+    assert !dry.settled && outro(dry) == 0
+    animate(mut dry, 2000)
+    assert dry.settled && outro(dry) == OUTRO_MS
+}
+
+test "percentile focus toggles and resets with zoom" {
+    let b = Board { title: "test", duration: 10, limit: 1 }
+    let cmds = ui.Cmds.new<Msg>()
+    update(mut b, Msg.Focus(2), mut cmds)
+    assert b.focus == 2
+    update(mut b, Msg.Focus(2), mut cmds)
+    assert b.focus == 0
+    update(mut b, Msg.Focus(3), mut cmds)
+    update(mut b, Msg.Reset, mut cmds)
+    assert b.focus == 0 && b.span == 60
+    assert latency_ms(1501) == "1.501"
+}
+
+test "globe rotates independently after the particle outro and pauses without jumping" {
+    let b = Board { title: "test", duration: 1, limit: 1, finished: true }
+    let cmds = ui.Cmds.new<Msg>()
+    animate(mut b, 0)
+    animate(mut b, 2000)
+    let before = b.globe_ms
+    let flow = b.flow_ms
+    animate(mut b, 2033)
+    assert b.settled && b.flow_ms == flow && b.globe_ms == before+33
+    update(mut b, Msg.Pause, mut cmds)
+    animate(mut b, 2066)
+    assert b.globe_ms == before+33
+    update(mut b, Msg.Pause, mut cmds)
+    animate(mut b, 10000)
+    assert b.globe_ms == before+113
+}

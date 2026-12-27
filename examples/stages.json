@@ -1,0 +1,16 @@
+{
+  "name": "local-stages",
+  "target": { "url": "http://127.0.0.1:8080/health" },
+  "load": {
+    "mode": "open_loop",
+    "max_in_flight": 8,
+    "stages": [
+      { "duration": "2s", "target_rps": 20 },
+      { "duration": "2s", "target_rps": 20 },
+      { "duration": "500ms", "target_rps": 60 },
+      { "duration": "500ms", "target_rps": 20 },
+      { "duration": "2s", "target_rps": 0 }
+    ]
+  },
+  "thresholds": { "error_rate_pct_lt": 1, "min_rps": 16 }
+}

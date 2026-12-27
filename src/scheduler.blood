@@ -1,0 +1,211 @@
+namespace bloodforge
+
+fn workers(l: Load) -> u64 {
+    if l.mode == "open_loop" { l.max_in_flight } else { l.vus }
+}
+
+// Twice the trapezoid area in milliseconds, so 2000 units = one request.
+@derive(Copy)
+struct Ramp {
+    start_us: u64, span_us: u64, from_rps: u64, to_rps: u64, area: u64, end: u64,
+}
+
+fn due(p: Plan, ticket: u64) -> u64 {
+    if p.ramps.is_empty() { return ticket * 1000000 / p.scenario.load.target_rps }
+    // Midpoints carry fractional requests across stages without rounding each stage.
+    let target = ticket*2000 + 1000
+    let lo = 0u64
+    let hi = p.ramps.len()
+    while lo < hi {
+        let mid = lo + (hi-lo)/2
+        if p.ramps[mid].end <= target { lo = mid+1 } else { hi = mid }
+    }
+    if lo == p.ramps.len() { return p.duration_us }
+    let s = p.ramps[lo]
+    if target == s.area { return s.start_us }
+    // Invert the integral of a linear rate without subtracting nearly equal roots.
+    let part = (target-s.area).to_f64() / (s.end-s.area).to_f64()
+    let a = s.from_rps.to_f64()
+    let b = s.to_rps.to_f64()
+    let speed = std.f64.sqrt((1.0-part)*a*a + part*b*b)
+    let offset = (target-s.area).to_f64()*1000.0 / (a+speed)
+    s.start_us + std.num.min(offset.to_u64(), s.span_us-1)
+}
+
+fn simulate(p: Plan) -> Metrics needs { Transport, std.sys.Clock } {
+    let m = Metrics {}
+    let l = p.scenario.load.clone()
+    let open = l.mode == "open_loop"
+    let ready = Vec.filled(workers(l), std.sys.Clock.now())
+    loop (ticket: u64 = 0) {
+        let index = 0u64
+        for i in 1..ready.len() { if ready[i] < ready[index] { index = i } }
+        let at = if open { due(p, ticket) } else { ready[index] }
+        let start = std.num.max(at, ready[index])
+        if start >= p.duration_us { break }
+        let s = Transport.send(p, ticket)
+        advance(mut m, start / 1000000)
+        record(mut m, start - at + s.us, s.status, s.bytes, s.timeout)
+        ready[index] = start + s.us + (if open { 0 } else { l.think_time_ms * 1000 })
+        continue(ticket + 1)
+    }
+    advance(mut m, (p.duration_us - 1) / 1000000)
+    m
+}
+
+fn dry_run(p: Plan) -> Metrics {
+    provide { std.sys.Clock.Fixed, Mock } { simulate(p) }
+}
+
+test "fixed seed and absolute arrivals" {
+    provide { std.sys.MemFs } {
+        let p = parse(["run","http://localhost","--rate","1000/s","-d","1s","--dry-run","--seed","42"])?
+        let a = dry_run(p)
+        let b = dry_run(p)
+        assert a.count == 1000 && a.bins == b.bins
+    }
+}
+
+struct Session {
+    failed: bool = false,
+    runner: Runner = Runner {},
+    metrics: Metrics = Metrics {},
+}
+
+fn worker(p: Plan, epoch: u64, next: std.sync.Atomic<u64>, stats: std.sync.Mutex<Session>, stop: std.tasks.CancelToken)
+    needs { Transport, std.sys.Clock, std.tasks.Tasks } {
+    let open = p.scenario.load.mode == "open_loop"
+    let ready = 0u64
+    loop {
+        if stop.is_cancelled() { break }
+        let ticket = next.fetch_add(1, .Relaxed)
+        let at = if open { due(p, ticket) } else { ready }
+        if at >= p.duration_us { break }
+        let now = (std.sys.Clock.now() - epoch) / 1000
+        loop {
+            if now >= at || stop.is_cancelled() { break }
+            std.sys.Clock.sleep(std.time.nanos(std.num.min(10000u64, at - now) * 1000))
+            now = (std.sys.Clock.now() - epoch) / 1000
+        }
+        let start = (std.sys.Clock.now() - epoch) / 1000
+        if start >= p.duration_us || stop.is_cancelled() { break }
+        if !admit(stats, workers(p.scenario.load)) { break }
+        let s = Transport.send(p, ticket)
+        let lag = if open { std.num.max(start, at) - at } else { 0 }
+        stats.with { mut session =>
+            session.runner = transition(session.runner, .Finish, workers(p.scenario.load)) ?? session.runner
+            advance(mut session.metrics, start / 1000000)
+            record(mut session.metrics, lag + s.us, s.status, s.bytes, s.timeout)
+        }
+        ready = (std.sys.Clock.now() - epoch) / 1000 + p.scenario.load.think_time_ms * 1000
+    }
+}
+
+fn run_live(p: Plan, mut board: Board, mut runner: ui.app.Runner<u64, Msg>) -> u8 needs { ui.WindowHost, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup, std.sys.Clock, std.tasks.Tasks, std.sys.Signals, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, sql.Error } {
+    let w = std.sys.Signals.open([.Int])?
+    let stats = std.sync.Mutex.new(Session {})
+    let next = std.sync.Atomic.new(0u64)
+    let done = std.sync.Atomic.new(false)
+    let f = feed()
+    let epoch = std.sys.Clock.now()
+    scope {
+        let stop = std.tasks.scope_token()
+        let job = fork {
+            let n = workers(p.scenario.load)
+            // Large runs share pollers to stay below the native carrier limit.
+            let groups = if n <= 64 { n } else if p.scenario.target.max_redirects > 0 { 32u64 } else { 8u64 }
+            std.tasks.for_n_unordered(groups, groups) { group =>
+                let size = (n + groups - 1 - group) / groups
+                run_pool(p, size, epoch, next, stats, stop)
+            }
+            done.store(true, .Release)
+        }
+        let monitor = fork {
+            if !p.no_ui {
+                loop {
+                    if done.load(.Acquire) || stop.is_cancelled() { break }
+                    let ms = (std.sys.Clock.now()-epoch)/1000000
+                    let sampled = stats.try_with { mut s =>
+                        (s.metrics.bins.clone(), s.metrics.count, s.metrics.errors, s.metrics.high,
+                            s.metrics.classes.clone(), s.metrics.bars.clone(), s.metrics.recent.clone(), s.runner.active)
+                    }
+                    if sampled is .Some(values) {
+                        let (bins, count, errors, high, classes, bars, recent, active) = move values
+                        let copy = Metrics { bins, count, errors, high, classes, bars, recent }
+                        publish(f.cells, copy, active, ms)
+                    }
+                    std.sys.Clock.sleep(std.time.millis(100))
+                }
+            }
+        }
+        let tick = 1u64
+        let previous = 0u64
+        loop {
+            if stop.is_cancelled() { break }
+            if done.load(.Acquire) && std.sys.Clock.now() - epoch >= p.duration_us * 1000 { break }
+            if !p.no_ui {
+                refresh(mut board, f)
+                if !runner.next(mut board, shell, draw, update) || !runner.is_open(1) { board.stopping = true }
+            }
+            if board.stopping || (std.sys.Signals.try_recv(w) ?? .None).is_some() {
+                board.stopping = true
+                stats.with { mut s => s.runner = transition(s.runner, .Abort, workers(p.scenario.load)) ?? s.runner }
+                stop.cancel()
+                break
+            }
+            let ns = std.sys.Clock.now() - epoch
+            if ns >= tick * 1000000000 {
+                let total = stats.with { mut m => m.metrics.count }
+                std.sys.Stdio.eprintln("$tick s: ${total - previous} req/s, $total requests")
+                previous = total
+                tick += 1
+            }
+            if p.no_ui { std.sys.Clock.sleep(std.time.millis(5)) }
+        }
+        std.tasks.Task.join_ok(move job)
+        std.tasks.Task.join_ok(move monitor)
+    }
+    let elapsed = std.num.max(1u64, (std.sys.Clock.now() - epoch) / 1000)
+    let session = std.sync.Mutex.into_inner(move stats)
+    std.sys.Signals.close(move w)?
+    if session.failed { std.sys.Stdio.eprintln("HTTP reactor failed"); return 1 }
+    let limit = workers(p.scenario.load)
+    let aborted = session.runner.phase == .Aborted
+    if !aborted { session.runner = transition(session.runner, .Complete, limit) ?? session.runner }
+    if transition(session.runner, .Drain, limit).is_none() {
+        std.sys.Stdio.eprintln("Workers failed to drain")
+        return 1
+    }
+    if aborted { std.sys.Stdio.eprintln("Interrupted. Partial results follow.") }
+    let duration = if aborted { elapsed } else { p.duration_us }
+    advance(mut session.metrics, (duration - 1) / 1000000)
+    if !p.no_ui && !aborted { finish_board(mut board, session.metrics, p.duration_us) }
+    export_report(p, session.metrics, duration, aborted)?
+}
+
+fn run_pool(p: Plan, size: u64, epoch: u64, next: std.sync.Atomic<u64>, stats: std.sync.Mutex<Session>, stop: std.tasks.CancelToken)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup, std.sys.Clock, std.tasks.Tasks } {
+    let config = http.ClientReactorConfig {
+        allow_http: true, allow_private_ips: true,
+        max_conns_per_host: size, max_idle_per_host: size, max_idle_total: size,
+    }
+    if size > 1 && p.scenario.target.max_redirects == 0 {
+        if (try multiplex(p, size, config, epoch, next, stats, stop)).is_err() {
+            stats.with { mut s => s.failed = true }
+            stop.cancel()
+        }
+        return
+    }
+    provide { http.Client.Reactor(config), PlainHttp, Live } {
+        std.tasks.for_n_unordered(size, size) { _i => worker(p, epoch, next, stats, stop) }
+    }
+}
+
+fn admit(stats: std.sync.Mutex<Session>, limit: u64) -> bool {
+    stats.with { mut session =>
+        if transition(session.runner, .Start, limit) is .Some(r) {
+            session.runner = r
+            true
+        } else { false }
+    }
+}

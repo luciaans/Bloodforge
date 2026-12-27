@@ -1,0 +1,85 @@
+namespace bloodforge
+
+@derive(Copy)
+struct Point {
+    count: u64, errors: u64, p50: u64, p95: u64, p99: u64,
+}
+
+fn point(m: Metrics) -> Point {
+    Point {
+        count: m.window_count, errors: m.window_errors,
+        p50: quantile(m.window_bins, m.window_count, m.window_high, 500),
+        p95: quantile(m.window_bins, m.window_count, m.window_high, 950),
+        p99: quantile(m.window_bins, m.window_count, m.window_high, 990),
+    }
+}
+
+fn advance(mut m: Metrics, second: u64) {
+    if second <= m.series.len() { return }
+    m.series.push(point(m))
+    m.window_bins = Vec.filled(7424, 0u64)
+    m.window_count = 0
+    m.window_errors = 0
+    m.window_high = 0
+    for i in m.series.len()..second {
+        m.series.push(Point { count: 0, errors: 0, p50: 0, p95: 0, p99: 0 })
+    }
+}
+
+fn category(index: u64) -> str {
+    match index {
+        0 => "2xx", 1 => "3xx", 2 => "4xx", 3 => "5xx", 4 => "Timeout", _ => "Connection",
+    }
+}
+
+fn error_name(code: u64) -> str {
+    if code == 1 { "Timeout" } else if code == 2 { "Connection" } else { "HTTP $code" }
+}
+
+fn classify(mut m: Metrics, status: u16, timeout: bool) {
+    let i = if timeout { 4u64 } else if status >= 200 && status < 600 { status.to_u64() / 100 - 2 } else { 5u64 }
+    m.classes[i] += 1
+    if i < 2 { return }
+    m.window_errors += 1
+    let code = if i == 4 { 1u64 } else if i == 5 { 2u64 } else { status.to_u64() }
+    for j in 0..10 {
+        if m.recent[j] == code || m.recent[j] == 0 || j == 9 {
+            for k in 0..j { m.recent[j-k] = m.recent[j-k-1] }
+            m.recent[0] = code
+            break
+        }
+    }
+}
+
+// One writer. Odd sequence numbers mark an update in progress.
+struct Feed { cells: Vec<std.sync.Atomic<u64>> }
+
+fn feed() -> Feed {
+    let cells = Vec.new<std.sync.Atomic<u64>>()
+    for i in 0..36 { cells.push(std.sync.Atomic.new(0u64)) }
+    Feed { cells }
+}
+
+fn publish(cells: [std.sync.Atomic<u64>], m: Metrics, active: u64, ms: u64) {
+    let _ = cells[0].fetch_add(1, .SeqCst)
+    cells[1].store(ms, .SeqCst)
+    cells[2].store(m.count, .SeqCst)
+    cells[3].store(m.errors, .SeqCst)
+    cells[4].store(active, .SeqCst)
+    for i in 0..6 { cells[5+i].store(m.classes[i], .SeqCst) }
+    for i in 0..10 { cells[11+i].store(m.recent[i], .SeqCst) }
+    for i in 0..12 { cells[21+i].store(m.bars[i], .SeqCst) }
+    cells[33].store(percentile(m, 500), .SeqCst)
+    cells[34].store(percentile(m, 950), .SeqCst)
+    cells[35].store(percentile(m, 990), .SeqCst)
+    let _ = cells[0].fetch_add(1, .SeqCst)
+}
+
+fn snapshot(cells: [std.sync.Atomic<u64>]) -> Option<Vec<u64>> {
+    let seq = cells[0].load(.SeqCst)
+    if seq % 2 == 1 || seq == 0 { return .None }
+    let values = Vec.new<u64>()
+    for i in 0..cells.len() { values.push(cells[i].load(.SeqCst)) }
+    if seq != cells[0].load(.SeqCst) { return .None }
+    .Some(values)
+}

@@ -1,0 +1,85 @@
+namespace bloodforge
+
+@derive(Copy)
+struct Model { limit: u64 }
+
+impl verify.Model<Runner, Event> for Model {
+    fn init(m: Model, mut out: Vec<Runner>) { out.push(Runner {}) }
+    fn actions(m: Model, s: Runner, mut out: Vec<Event>) {
+        let events: Vec<Event> = [.Start, .Finish, .Abort, .Complete, .Drain]
+        for e in events {
+            if transition(s, e, m.limit).is_some() { out.push(e) }
+        }
+    }
+    fn step(m: Model, s: Runner, e: Event) -> Option<Runner> {
+        transition(s, e, m.limit)
+    }
+    fn check(m: Model, s: Runner, mut broken: Vec<verify.FailureId>) {
+        if s.active > m.limit || (s.phase == .Drained && s.active != 0) ||
+            (s.active == 0 && transition(s, .Finish, m.limit).is_some()) ||
+            (s.phase != .Running && (transition(s, .Start, m.limit).is_some() ||
+             transition(s, .Complete, m.limit).is_some() || transition(s, .Abort, m.limit).is_some())) {
+            broken.push(verify.FailureId.invariant("runner", .Custom("invalid transition")))
+        }
+    }
+}
+
+impl verify.Temporal<Runner, Event, Phase, Event> for Model {
+    fn holds(m: Model, p: Phase, s: Runner) -> bool { s.phase == p }
+}
+
+test "one stage never restarts and cancellation drains" {
+    let sp = verify.spec<Model, Runner, Event>(Model { limit: 1000 })
+    let graph = sp.explore(.{ name: "runner" })
+    let props: Vec<verify.Property<Phase>> = [
+        .LeadsTo { trigger: .Aborted, response: .Drained },
+        .LeadsTo { trigger: .Completed, response: .Drained },
+    ]
+    sp.liveness_of(graph, props, [], .{})
+}
+
+test "dry run produces identical gate and JSON with mock timeouts" {
+    provide { std.sys.MemFs } {
+        let p = parse(["run","http://localhost","-c","2","-d","100ms","--dry-run","--seed","7","--timeout","1ms","--error-rate-pct-lt","10"])?
+        let a = summary(dry_run(p), p.scenario, true, p.duration_us)
+        let b = summary(dry_run(p), p.scenario, true, p.duration_us)
+        assert a.timeouts > 0 && a.errors == a.timeouts
+        assert evaluate(mut a, p.scenario.thresholds) == 2
+        assert evaluate(mut b, p.scenario.thresholds) == 2
+        assert std.json.encode(a) == std.json.encode(b)
+    }
+}
+
+test "stages ramp, sustain, spike and drain on one deterministic timeline" {
+    provide { std.sys.MemFs } {
+        std.sys.write_text("profile.json", r#"{"load":{"mode":"open_loop","stages":[{"duration":"2s","target_rps":20},{"duration":"2s","target_rps":20},{"duration":"500ms","target_rps":60},{"duration":"500ms","target_rps":20},{"duration":"2s","target_rps":0}]}}"#)?
+        let p = parse(["run","http://localhost","--config","profile.json","--dry-run","--seed","42"])?
+        assert p.duration_us == 7000000 && due(p,120) == p.duration_us
+        for i in 0..120 { assert due(p,i) < due(p,i+1) }
+        let a = dry_run(p)
+        let b = dry_run(p)
+        assert a.count == 120 && a.bins == b.bins
+        let expected: Vec<u64> = [5,15,20,20,40,15]
+        assert a.series.len() == expected.len() && point(a).count == 5
+        for i in 0..expected.len() { assert a.series[i].count == expected[i] }
+        for flag in ["-c","--rate","-d"] {
+            let value = if flag == "-d" { "1s" } else { "1" }
+            assert (try parse(["run","http://localhost","--config","profile.json",flag.clone(),value])).is_err()
+        }
+    }
+}
+
+test "stage boundaries skip zero-rate holds and validate duration and rate" {
+    provide { std.sys.MemFs } {
+        std.sys.write_text("idle.json", r#"{"load":{"mode":"open_loop","target_rps":1,"stages":[{"duration":"1s","target_rps":0},{"duration":"1s","target_rps":0},{"duration":"1s","target_rps":1}]}}"#)?
+        let p = parse(["run","http://localhost","--config","idle.json"])?
+        assert due(p,0) == 2000000 && due(p,1) == 3000000
+        for bad in [r#"{"duration":"0s","target_rps":1}"#, r#"{"duration":"1s","target_rps":1000001}"#, r#"{"duration":"1s","target_rps":0}"#, r#"{"duration":"86400s","target_rps":1},{"duration":"1ms","target_rps":1}"#] {
+            let json = r#"{"load":{"mode":"open_loop","stages":["#
+            json.push(bad)
+            json.push("]}}")
+            std.sys.write_text("bad.json", json)?
+            assert (try parse(["run","http://localhost","--config","bad.json"])).is_err()
+        }
+    }
+}

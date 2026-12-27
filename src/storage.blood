@@ -1,0 +1,107 @@
+namespace bloodforge
+
+const DEFAULT_DB: str = ".bloodforge/history.db"
+
+@derive(sql.Row)
+struct Saved {
+    id: str, name: str, mode: str, total_requests: i64, rps_avg: f64,
+    p50_us: i64, p95_us: i64, p99_us: i64, error_rate_pct: f64, exit_code: i64, dry_run: i64,
+}
+
+fn schema() needs { sql.Db } fails { sql.Error } {
+    sql.exec_script("CREATE TABLE IF NOT EXISTS runs(id TEXT PRIMARY KEY, name TEXT NOT NULL, target_url TEXT NOT NULL, mode TEXT NOT NULL, started_at INTEGER NOT NULL, duration_ms INTEGER NOT NULL, total_requests INTEGER NOT NULL, error_count INTEGER NOT NULL, rps_avg REAL NOT NULL, p50_us INTEGER NOT NULL, p95_us INTEGER NOT NULL, p99_us INTEGER NOT NULL, p999_us INTEGER NOT NULL, error_rate_pct REAL NOT NULL, gate_passed INTEGER NOT NULL, exit_code INTEGER NOT NULL, dry_run INTEGER NOT NULL, config_json TEXT NOT NULL, report_json TEXT NOT NULL); CREATE TABLE IF NOT EXISTS histogram_buckets(run_id TEXT REFERENCES runs(id), upper_bound_us INTEGER, count INTEGER); CREATE TABLE IF NOT EXISTS timeseries_buckets(run_id TEXT REFERENCES runs(id), sec_offset INTEGER, rps REAL, errors INTEGER, p50_us INTEGER, p95_us INTEGER, p99_us INTEGER); CREATE TABLE IF NOT EXISTS error_samples(run_id TEXT REFERENCES runs(id), category TEXT, message TEXT, count INTEGER);")?
+}
+
+fn save(p: Plan, r: Report, m: Metrics, started: i64) -> str needs { sql.Db } fails { sql.Error } {
+    schema()?
+    let id = "run_$started"
+    let safe = p.scenario.clone()
+    let parsed = http.parse_url(safe.target.url) ?? fail sql.Error.Usage
+    let url = "http://${parsed.host}:${parsed.port}"
+    safe.target = Target { url: url.clone(), method: p.scenario.target.method.clone(), timeout_ms: p.scenario.target.timeout_ms, max_redirects: p.scenario.target.max_redirects }
+    let config = std.json.encode(safe)
+    let report = std.json.encode(r)
+    let pass = if r.exit_code == 0 { 1i64 } else { 0i64 }
+    let dry = if p.dry { 1i64 } else { 0i64 }
+    sql.tx_write { mut tx =>
+        let _ = tx.exec(sql"INSERT INTO runs VALUES($id, ${r.name}, $url, ${r.mode}, $started, ${(r.duration_us/1000).to_i64()}, ${r.total_requests.to_i64()}, ${r.errors.to_i64()}, ${r.rps}, ${r.p50_us.to_i64()}, ${r.p95_us.to_i64()}, ${r.p99_us.to_i64()}, ${r.p999_us.to_i64()}, ${r.error_rate_pct}, $pass, ${r.exit_code.to_i64()}, $dry, $config, $report)")?
+        for i in 0..=m.series.len() {
+            let b = if i < m.series.len() { m.series[i] } else { point(m) }
+            let span = std.num.clamp(r.duration_us - std.num.min(r.duration_us, i * 1000000), 1u64, 1000000u64)
+            let rate = b.count.to_f64() * 1000000.0 / span.to_f64()
+            let _ = tx.exec(sql"INSERT INTO timeseries_buckets VALUES($id, ${i.to_i64()}, $rate, ${b.errors.to_i64()}, ${b.p50.to_i64()}, ${b.p95.to_i64()}, ${b.p99.to_i64()})")?
+        }
+        for i in 2..6 {
+            if m.classes[i] > 0 {
+                let label = category(i)
+                let _ = tx.exec(sql"INSERT INTO error_samples VALUES($id, $label, $label, ${m.classes[i].to_i64()})")?
+            }
+        }
+        for i in 0..m.bins.len() {
+            if m.bins[i] == 0 { continue }
+            let upper = bucket_end(i, m.high).to_i64()
+            let _ = tx.exec(sql"INSERT INTO histogram_buckets VALUES($id, $upper, ${m.bins[i].to_i64()})")?
+        }
+    }?
+    id
+}
+
+fn rounded(x: f64) -> str { std.text.show((x * 1000.0).round() / 1000.0) }
+
+fn comparison(label: str, a: f64, b: f64, higher: bool) -> str {
+    let delta = b - a
+    let change = if a == 0.0 { "n/a" } else { "${rounded(delta * 100.0 / a)}%" }
+    let verdict = if delta == 0.0 { "unchanged" } else if (delta > 0.0) == higher { "improved" } else { "regressed" }
+    "$label | ${rounded(a)} | ${rounded(b)} | ${rounded(delta)} | $change | $verdict\n"
+}
+
+fn diff(a: Saved, b: Saved) -> str {
+    let s = "Metric | ${a.id} | ${b.id} | Delta | Change | Result\n"
+    s.push(comparison("RPS", a.rps_avg, b.rps_avg, true))
+    s.push(comparison("p50 us", a.p50_us.to_f64(), b.p50_us.to_f64(), false))
+    s.push(comparison("p95 us", a.p95_us.to_f64(), b.p95_us.to_f64(), false))
+    s.push(comparison("p99 us", a.p99_us.to_f64(), b.p99_us.to_f64(), false))
+    s.push(comparison("Error %", a.error_rate_pct, b.error_rate_pct, false))
+    s
+}
+
+fn lookup(id: str) -> Saved needs { sql.Db } fails { sql.Error, Invalid } {
+    let found = sql"SELECT id,name,mode,total_requests,rps_avg,p50_us,p95_us,p99_us,error_rate_pct,exit_code,dry_run FROM runs WHERE id=$id".query_opt<Saved>()?
+    let .Some(row) = found else { fail Invalid { reason: "Run not found: $id" } }
+    row
+}
+
+fn history(args: Vec<str>) -> u8 needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { sql.Error, Invalid, std.sys.IoError } {
+    let compare = args[0] == "diff"
+    let db = DEFAULT_DB
+    let limit = 10u64
+    let ids: Vec<str> = []
+    loop (i: u64 = 1) {
+        if i == args.len() { break }
+        if args[i] == "--db" || (!compare && args[i] == "--limit") {
+            require(i + 1 < args.len(), "Missing option value")?
+            if args[i] == "--db" { db = args[i+1].clone() } else { limit = number(args[i+1])? }
+            continue(i + 2)
+        }
+        ids.push(args[i].clone())
+        continue(i + 1)
+    }
+    require(db != "" && limit >= 1 && limit <= 1000 && ids.len() == (if compare { 2 } else { 0 }), "Usage: history [--limit 1..1000] or diff ID_A ID_B [--db FILE]")?
+    if !std.sys.Fs.exists(db)? {
+        require(!compare, "History database not found")?
+        std.sys.Stdio.write_out("No runs yet.\n")?
+        return 0
+    }
+    provide { sql.sqlite.Open(db, .{}) } {
+        if compare { std.sys.Stdio.write_out(diff(lookup(ids[0])?, lookup(ids[1])?))? }
+        else {
+            let rows = sql"SELECT id,name,mode,total_requests,rps_avg,p50_us,p95_us,p99_us,error_rate_pct,exit_code,dry_run FROM runs ORDER BY started_at DESC LIMIT ${limit.to_i64()}".query_as<Saved>()?
+            std.sys.Stdio.write_out("ID | Name | Mode | Requests | RPS | p99 us | Error % | Exit\n")?
+            for row in rows {
+                let kind = if row.dry_run == 1 { "dry " } else { "" }
+                std.sys.Stdio.write_out("${row.id} | ${row.name} | $kind${row.mode} | ${row.total_requests} | ${rounded(row.rps_avg)} | ${row.p99_us} | ${rounded(row.error_rate_pct)} | ${row.exit_code}\n")?
+            }
+        }
+    }
+    0
+}

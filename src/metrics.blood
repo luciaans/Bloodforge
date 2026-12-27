@@ -1,0 +1,84 @@
+namespace bloodforge
+
+struct Metrics {
+    classes: Vec<u64> = Vec.filled(6, 0u64),
+    recent: Vec<u64> = Vec.filled(10, 0u64),
+    bars: Vec<u64> = Vec.filled(12, 0u64),
+    series: Vec<Point> = [],
+    window_count: u64 = 0, window_errors: u64 = 0, window_high: u64 = 0,
+    window_bins: Vec<u64> = Vec.filled(7424, 0u64),
+    bins: Vec<u64> = Vec.filled(7424, 0u64),
+    count: u64 = 0,
+    errors: u64 = 0,
+    timeouts: u64 = 0,
+    bytes: u64 = 0,
+    sum: f64 = 0.0,
+    low: u64 = 0,
+    high: u64 = 0,
+}
+
+// HDR, 128 steps per doubling. Values through 255 us are exact.
+fn record(mut m: Metrics, us: u64, status: u16, size: u64, timeout: bool) {
+    let shift = 64u64 - std.num.min(64u64, us.leading_zeros() + 8)
+    let index = shift * 128 + (us >> shift)
+    m.bins[index] += 1
+    m.window_bins[index] += 1
+    m.window_high = std.num.max(m.window_high, us)
+    m.window_count += 1
+    m.bars[std.num.min(11u64, shift)] += 1
+    classify(mut m, status, timeout)
+    if m.count == 0 || us < m.low { m.low = us }
+    m.high = std.num.max(us, m.high)
+    m.count += 1
+    m.sum += us.to_f64()
+    m.bytes += size
+    if status < 200 || status >= 400 { m.errors += 1 }
+    if timeout { m.timeouts += 1 }
+}
+
+fn percentile(m: Metrics, permille: u64) -> u64 {
+    quantile(m.bins, m.count, m.high, permille)
+}
+
+fn quantile(bins: Vec<u64>, count: u64, high: u64, permille: u64) -> u64 {
+    if count == 0 { return 0 }
+    let rank = (count * permille + 999) / 1000
+    let seen = 0u64
+    for i in 0..bins.len() {
+        seen += bins[i]
+        if seen >= rank {
+            return bucket_end(i, high)
+        }
+    }
+    high
+}
+
+@derive(std.Json)
+struct Report {
+    name: str, mode: str, dry_run: bool, duration_us: u64,
+    total_requests: u64, errors: u64, timeouts: u64,
+    rps: f64, bytes_per_sec: f64, error_rate_pct: f64,
+    min_us: u64, mean_us: f64, max_us: u64,
+    p50_us: u64, p90_us: u64, p95_us: u64, p99_us: u64, p999_us: u64,
+    partial: bool = false, exit_code: u8 = 0, violations: Vec<str> = [],
+}
+
+fn summary(m: Metrics, sc: Scenario, dry: bool, elapsed: u64) -> Report {
+    let n = std.num.max(1u64, m.count).to_f64()
+    let seconds = elapsed.to_f64() / 1000000.0
+    Report {
+        name: sc.name.clone(), mode: sc.load.mode.clone(), dry_run: dry, duration_us: elapsed,
+        total_requests: m.count, errors: m.errors, timeouts: m.timeouts,
+        rps: m.count.to_f64() / seconds, bytes_per_sec: m.bytes.to_f64() / seconds,
+        error_rate_pct: m.errors.to_f64() * 100.0 / n,
+        min_us: m.low, mean_us: m.sum / n, max_us: m.high,
+        p50_us: percentile(m, 500), p90_us: percentile(m, 900), p95_us: percentile(m, 950),
+        p99_us: percentile(m, 990), p999_us: percentile(m, 999),
+    }
+}
+
+fn bucket_end(i: u64, high: u64) -> u64 {
+    let shift = std.num.max(1u64, i / 128) - 1
+    if i == 7423 { return high }
+    std.num.min(high, ((i - shift * 128 + 1) << shift) - 1)
+}

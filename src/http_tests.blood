@@ -1,0 +1,57 @@
+namespace bloodforge
+
+fn serve(listener: std.os.Fd) needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError, std.Malformed } {
+    let socket = std.sys.Net.accept(listener)?
+    defer std.sys.Net.close_quiet(move socket)
+    for i in 0..3 {
+        let buf = std.bytes.Bytes.new()
+        loop {
+            if std.sys.Net.recv_upto(socket, mut buf, 4096)? == 0 { return }
+            if buf.to_str()?.contains("\r\n\r\n") { break }
+        }
+        if i == 2 { std.sys.Clock.sleep(std.time.millis(250)); return }
+        std.sys.Net.send(socket, "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")?
+    }
+}
+
+test "loopback reuses a socket and classifies timeout" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.LiteralLookup,
+        http.Client.Reactor(http.ClientReactorConfig { allow_http: true, allow_private_ips: true }), PlainHttp, Live } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.parse("127.0.0.1:0")?, .{})?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let p = parse(["run", "http://127.0.0.1:$port/", "--timeout", "100ms"])?
+        scope {
+            let server = fork { try { serve(listener)?; true } catch { std.sys.IoError { .. } | std.Malformed { .. } => false } }
+            let a = Transport.send(p, 0)
+            let b = Transport.send(p, 1)
+            let c = Transport.send(p, 2)
+            assert a.status == 200 && b.bytes == 2 && c.timeout
+            assert http.ClientReactorCtrl.dials() == 1
+            assert std.tasks.Task.join_ok(move server)
+        }
+    }
+}
+
+test "multiplexed clients drain both sockets after timeouts" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.LiteralLookup } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.parse("127.0.0.1:0")?, .{})?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let p = parse(["run", "http://127.0.0.1:$port/", "-c", "2", "-d", "150ms", "--timeout", "200ms"])?
+        let stats = std.sync.Mutex.new(Session {})
+        let next = std.sync.Atomic.new(0u64)
+        let config = http.ClientReactorConfig { allow_http: true, allow_private_ips: true }
+        scope {
+            let a = fork { try { serve(listener)?; true } catch { std.sys.IoError { .. } | std.Malformed { .. } => false } }
+            let b = fork { try { serve(listener)?; true } catch { std.sys.IoError { .. } | std.Malformed { .. } => false } }
+            let result = try multiplex(p, 2, config, std.sys.Clock.now(), next, stats, std.tasks.scope_token())
+            assert result.is_ok()
+            assert std.tasks.Task.join_ok(move a)
+            assert std.tasks.Task.join_ok(move b)
+        }
+        let s = std.sync.Mutex.into_inner(move stats)
+        assert s.runner.active == 0 && s.metrics.count == 6
+        assert s.metrics.bytes == 8 && s.metrics.timeouts == 2 && s.metrics.errors == 2
+    }
+}

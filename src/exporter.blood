@@ -1,0 +1,154 @@
+namespace bloodforge
+
+fn gate_label(r: Report) -> str {
+    if r.partial { "INTERRUPTED" } else if r.violations.is_empty() { "PASS" } else { "FAIL" }
+}
+
+fn markdown(r: Report) -> str {
+    let gate = gate_label(r)
+    let text = "### Bloodforge: ${r.name}\n\n**$gate** | ${r.mode} | dry-run: ${r.dry_run} | ${r.duration_us} us\n\n"
+    text.push("- ${r.total_requests} requests, ${r.rps} req/s, ${r.bytes_per_sec} bytes/s\n")
+    text.push("- ${r.errors} errors (${r.error_rate_pct}%), ${r.timeouts} timeouts\n")
+    text.push("- Latency (us): min ${r.min_us}, mean ${r.mean_us}, max ${r.max_us}\n")
+    text.push("- p50 ${r.p50_us}, p90 ${r.p90_us}, p95 ${r.p95_us}, p99 ${r.p99_us}, p99.9 ${r.p999_us}\n")
+    for item in r.violations { text.push("- FAIL: $item\n") }
+    text
+}
+
+fn export_report(p: Plan, m: Metrics, elapsed: u64, partial: bool) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, sql.Error } {
+    let r = summary(m, p.scenario, p.dry, elapsed)
+    r.partial = partial
+    let code = evaluate(mut r, p.scenario.thresholds)
+    r.exit_code = if partial { 1 } else { code }
+    for item in r.violations { std.sys.Stdio.eprintln(item) }
+    let md = markdown(r)
+    std.sys.Stdio.write_out(md)?
+    let parent = std.path.parent(p.db) ?? "."
+    if parent != "" && parent != "." { std.sys.Fs.make_dir_all(parent)? }
+    let started = std.sys.Clock.wall().ns - (if p.dry { 0i64 } else { elapsed.to_i64() * 1000 })
+    provide { sql.sqlite.Open(p.db, .{}) } {
+        let id = save(p, r, m, started)?
+        std.sys.Stdio.eprintln("Saved $id")
+        if p.out != "" { write_report(p.db, p.out, render_report(id, r, report_format(p.out))?)? }
+    }
+    r.exit_code
+}
+
+fn write_report(db: str, out: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if std.sys.Fs.exists(out)? {
+        let file = std.sys.Fs.stat(out)?.file_id()
+        if file.is_some() && file == std.sys.Fs.stat(db)?.file_id() { fail std.sys.io_of(std.os.EINVAL, out) }
+    }
+    std.sys.write_text(out, text)?
+}
+
+fn report_format(path: str) -> str {
+    if path.ends_with(".json") { "json" }
+    else if path.ends_with(".md") { "md" }
+    else if path.ends_with(".csv") { "csv" }
+    else if path.ends_with(".html") { "html" }
+    else { "" }
+}
+
+@derive(Copy, sql.Row)
+struct IntervalRow {
+    sec_offset: i64, rps: f64, errors: i64, p50_us: i64, p95_us: i64, p99_us: i64,
+}
+
+fn escape_html(s: str) -> str {
+    s.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+}
+
+fn html_header(r: Report) -> str {
+    let html = r#"<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Bloodforge benchmark</title>
+<style>
+body{margin:5vw auto;padding:0 4vw;max-width:980px;background:#0b0b0b;color:#f7f5f2;font:15px/1.6 monospace}
+strong{color:#ff3953;font:bold 30px sans-serif;letter-spacing:-1px}h1,p{overflow-wrap:anywhere}
+mark{background:#ff3953;color:#090909;padding:4px}section{overflow:auto}table{width:100%;border-collapse:collapse}
+th,td{padding:8px;text-align:right;border-bottom:1px solid #393536}th{color:#ff3953}tr:hover{background:#26151a}
+@media print{body,th,strong{color:black;background:white}}
+</style><body><strong>BLOODFORGE</strong>"#
+    html.push("<h1>${escape_html(r.name)}</h1><p>Thresholds <mark>${gate_label(r)}</mark> &middot; ${escape_html(r.mode)} &middot; dry-run ${r.dry_run} &middot; ${r.duration_us} us</p>")
+    html.push("<p>${r.total_requests} requests &middot; ${rounded(r.rps)} req/s &middot; ${rounded(r.bytes_per_sec)} bytes/s<br>${r.errors} errors (${rounded(r.error_rate_pct)}%) &middot; ${r.timeouts} timeouts</p>")
+    for reason in r.violations { html.push("<p>FAIL &middot; ${escape_html(reason)}</p>") }
+    html.push("<h2>Latency (us)</h2><p>Min ${r.min_us} &middot; mean ${rounded(r.mean_us)} &middot; max ${r.max_us}<br>p50 ${r.p50_us} &middot; p90 ${r.p90_us} &middot; p95 ${r.p95_us} &middot; p99 ${r.p99_us} &middot; p99.9 ${r.p999_us}</p>")
+    html.push("<h2>Per second</h2><section><table><thead><tr><th>Offset (s)</th><th>Req/s</th><th>Errors</th><th>p50 (us)</th><th>p95 (us)</th><th>p99 (us)</th></tr></thead><tbody>")
+    html
+}
+
+fn render_report(id: str, r: Report, format: str) -> str needs { sql.Db } fails { sql.Error } {
+    if format == "md" { return markdown(r) }
+    if format == "json" { return std.json.encode(r) }
+    let csv = format == "csv"
+    let text = if csv { "sec_offset,rps,errors,p50_us,p95_us,p99_us\r\n" } else { html_header(r) }
+    let rows = sql"SELECT sec_offset,rps,errors,p50_us,p95_us,p99_us FROM timeseries_buckets WHERE run_id=$id ORDER BY sec_offset".query_as<IntervalRow>()?
+    for b in rows {
+        if csv {
+            text.push("${b.sec_offset},${b.rps},${b.errors},${b.p50_us},${b.p95_us},${b.p99_us}\r\n")
+        } else {
+            text.push("<tr><td>${b.sec_offset}</td><td>${rounded(b.rps)}</td><td>${b.errors}</td><td>${b.p50_us}</td><td>${b.p95_us}</td><td>${b.p99_us}</td></tr>")
+        }
+    }
+    if !csv { text.push("</tbody></table></section></body></html>\n") }
+    text
+}
+
+@derive(sql.Row)
+struct ArchivedReport { report_json: str }
+
+fn export_saved(args: Vec<str>) -> u8 needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { sql.Error, Invalid, std.sys.IoError } {
+    require(args.len() >= 2 && !args[1].starts_with("-"), "Usage: export ID --format md|json|csv|html [--out FILE] [--db FILE]")?
+    let id = args[1].clone()
+    let db = DEFAULT_DB
+    let format = ""
+    let out = ""
+    loop (i: u64 = 2) {
+        if i >= args.len() { break }
+        require(i+1 < args.len() && args[i+1] != "", "Missing export option value")?
+        if args[i] == "--db" { db = args[i+1].clone() }
+        else if args[i] == "--format" { format = args[i+1].clone() }
+        else if args[i] == "--out" { out = args[i+1].clone() }
+        else { fail Invalid { reason: "Unknown export option: ${args[i]}" } }
+        continue(i+2)
+    }
+    if format == "" { format = report_format(out) }
+    require(format == "md" || format == "json" || format == "csv" || format == "html", "Expected md, json, csv or html")?
+    require(out == "" || report_format(out) == format, "Output extension must match --format")?
+    require(db != out && std.sys.Fs.exists(db)?, "Missing history database or conflicting output path")?
+    provide { sql.sqlite.Open(db, .{}) } {
+        let found = sql"SELECT report_json FROM runs WHERE id=$id".query_opt<ArchivedReport>()?
+        let .Some(row) = found else { fail Invalid { reason: "Run not found: $id" } }
+        let report = try { std.json.decode<Report>(row.report_json)? } catch { _ => fail Invalid { reason: "Unreadable report: $id" } }
+        let text = render_report(id, report, format)?
+        if out == "" { std.sys.Stdio.write_out(text)? }
+        else { write_report(db, out, text)? }
+    }
+    0
+}
+
+test "saved export formats preserve time buckets, escape HTML and retain the gate" {
+    provide { std.sys.Clock.Fixed, std.sys.MemFs, sql.sqlite.Memory } {
+        let p = parse(["run","http://localhost/","--out","r.csv"])?
+        let m = Metrics {}
+        record(mut m, 500, 200, 5, false)
+        advance(mut m, 1)
+        record(mut m, 750, 503, 0, false)
+        let r = summary(m, p.scenario, true, 1500000)
+        r.name = "<script>&"
+        r.violations.push("bad < 1")
+        r.exit_code = 2
+        let id = save(p, r, m, 42)?
+        let csv = render_report(id, r, "csv")?
+        assert csv.lines().len() == 3
+        assert csv.contains("\r\n0,1.0,0,") && csv.contains("\r\n1,2.0,1,")
+        let html = render_report(id, r, "html")?
+        assert !html.contains("<script>") && html.contains("&lt;script&gt;&amp;")
+        assert html.contains("<mark>FAIL</mark>") && html.contains("bad &lt; 1")
+        assert render_report(id, r, "md")? == markdown(r)
+        assert std.json.decode<Report>(render_report(id, r, "json")?)?.exit_code == 2
+        r.partial = true
+        assert html_header(r).contains("INTERRUPTED")
+        assert (try parse(["run","http://localhost/","--out","r.xml"])).is_err()
+    }
+}

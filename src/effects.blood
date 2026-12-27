@@ -1,0 +1,44 @@
+namespace bloodforge
+
+@derive(Copy)
+struct Sample { status: u16, bytes: u64, timeout: bool, us: u64 }
+
+shareable service Transport {
+    fn send(p: Plan, ticket: u64) -> Sample;
+}
+
+layer Mock: Transport {
+    fn send(p: Plan, ticket: u64) -> Sample {
+        let cost = 500u64 + ((p.seed % 4001 + ticket % 4001) * 7919) % 4001
+        let limit = p.scenario.target.timeout_ms * 1000
+        if cost >= limit { return Sample { status: 0, bytes: 0, timeout: true, us: limit } }
+        Sample { status: 200, bytes: 128, timeout: false, us: cost }
+    }
+}
+
+layer Live: Transport needs { http.Client, std.sys.Clock } {
+    fn send(p: Plan, ticket: u64) -> Sample {
+        let start = std.sys.Clock.now()
+        let hops = p.scenario.target.max_redirects
+        let result = try {
+            let r = if hops == 0 { http.Client.execute(p.request)? }
+                else { http.execute_with_redirects(p.request, .{ max_redirects: hops.to_u32() })? }
+            Sample { status: r.status, bytes: r.body.len(), timeout: false, us: 0 }
+        } catch {
+            http.ClientError.Request { kind: .Timeout { .. }, .. } => Sample { status: 0, bytes: 0, timeout: true, us: 0 },
+            http.ClientError.Request { .. } | http.ClientError.Response { .. } => Sample { status: 0, bytes: 0, timeout: false, us: 0 },
+        }
+        result.us = (std.sys.Clock.now() - start) / 1000
+        result
+    }
+}
+
+layer PlainHttp: http.Client needs { http.Client } {
+    fn open(req: http.ClientRequest) -> http.OpenedResponse fails { http.ClientError } {
+        if !req.url.starts_with("http://") {
+            fail .Request { method: req.method, url: req.url.clone(), kind: .Insecure }
+        }
+        http.Client.open(req)?
+    }
+    ..
+}

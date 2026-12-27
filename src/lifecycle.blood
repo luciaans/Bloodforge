@@ -1,0 +1,31 @@
+namespace bloodforge
+
+@derive(Copy, Eq, Hash)
+enum Phase { Running, Completed, Aborted, Drained }
+@derive(Copy, Eq, Hash)
+enum Event { Start, Finish, Complete, Abort, Drain }
+@derive(Copy, Eq, Hash)
+struct Runner { phase: Phase = .Running, active: u64 = 0 }
+
+fn transition(s: Runner, e: Event, limit: u64) -> Option<Runner> {
+    let r = s
+    match e {
+        .Start => {
+            if r.phase != .Running || r.active >= limit { return .None }
+            r.active += 1
+        },
+        .Finish => {
+            if r.active == 0 { return .None }
+            r.active -= 1
+        },
+        .Complete | .Abort => {
+            if r.phase != .Running { return .None }
+            r.phase = if e == .Abort { .Aborted } else { .Completed }
+        },
+        .Drain => {
+            if r.active != 0 || (r.phase != .Completed && r.phase != .Aborted) { return .None }
+            r.phase = .Drained
+        },
+    }
+    .Some(r)
+}

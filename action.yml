@@ -1,0 +1,15 @@
+name: bloodforge-action
+description: Compare Bloodforge JSON reports and optionally update one pull request comment
+inputs:
+  report:
+    description: Current Bloodforge report as a JSON string
+    required: true
+  baseline:
+    description: Optional baseline report as a JSON string
+    required: false
+  token:
+    description: Optional GitHub token with pull-requests write access for same-repository pull requests
+    required: false
+runs:
+  using: node24
+  main: .github/report.cjs

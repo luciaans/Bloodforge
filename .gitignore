@@ -1,0 +1,16 @@
+.blood/
+*.exe
+*.dll
+*.pdb
+*.lib
+*.exp
+*.o
+*.obj
+/bloodforge
+.bloodforge/
+/report.json
+/report.md
+/report.csv
+/report.html
+/stages.csv
+/dist/
